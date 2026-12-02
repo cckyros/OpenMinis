@@ -225,6 +225,7 @@ static int64_t mpgWorseQuery(NSString *target, NSString *group, BOOL altFlags) {
 }
 
 static BOOL mpgEscalatedFS = NO;
+static int mpgWQSuccessCount = 0;
 
 /// One-shot escalation: consume a sandbox extension for each useful root.
 /// Best result wins — "/" grants everything; narrower roots are fallback.
@@ -236,12 +237,25 @@ static void mpgTryEscalate(void) {
         if (!group) return;
         NSOperatingSystemVersion v = [[NSProcessInfo processInfo] operatingSystemVersion];
         BOOL alt = (v.majorVersion == 26);
-        NSArray *targets = @[@"/", @"/var/mobile/Containers",
-                             @"/var/containers", @"/var/mobile/Media"];
+        // Precise targets matter: the kernel refuses to LIST container parent
+        // dirs under umbrella extensions, so each interesting subtree root is
+        // requested explicitly (WQFiles documents the same limitation).
+        NSArray *targets = @[@"/",
+                             @"/var/mobile",
+                             @"/var/mobile/Library",
+                             @"/var/mobile/Library/Mobile Documents",
+                             @"/var/mobile/Containers",
+                             @"/var/mobile/Containers/Data",
+                             @"/var/mobile/Containers/Data/Application",
+                             @"/var/mobile/Containers/Shared",
+                             @"/var/mobile/Containers/Shared/AppGroup",
+                             @"/var/containers",
+                             @"/var/mobile/Media"];
         for (NSString *t in targets) {
             if (mpgWorseQuery(t, group, alt) > 0 ||
                 mpgWorseQuery(t, group, !alt) > 0) {
                 mpgEscalatedFS = YES;
+                mpgWQSuccessCount++;
             }
         }
     });
@@ -833,8 +847,10 @@ static id mpPickerLegacyHook(id self, SEL _cmd, NSArray *types, NSInteger mode) 
 
     BOOL atRoot = [_current.path isEqualToString:_root.path];
     if (atRoot && _escalated) {
-        // Filesystem gateway row — the sandbox extension is process-wide, so
-        // after consuming it the whole tree is readable through normal APIs.
+        // Gateway rows — direct jumps to known fixed paths, bypassing the
+        // parent dirs the kernel refuses to list.
+        [all insertObject:[NSURL fileURLWithPath:@"/var/mobile/Containers/Data/Application" isDirectory:YES] atIndex:0];
+        [all insertObject:[NSURL fileURLWithPath:@"/var/mobile/Library/Mobile Documents/com~apple~CloudDocs" isDirectory:YES] atIndex:0];
         [all insertObject:[NSURL fileURLWithPath:@"/"] atIndex:0];
     }
     _entries = all;
@@ -845,7 +861,7 @@ static id mpPickerLegacyHook(id self, SEL _cmd, NSArray *types, NSInteger mode) 
     _titleLabel.text = name;
     if (atRoot) {
         _pathLabel.text = _escalated
-            ? @"我的 iPhone › Minis · 全盘访问已启用"
+            ? [NSString stringWithFormat:@"我的 iPhone › Minis · 全盘访问已启用 (%d)", mpgWQSuccessCount]
             : @"我的 iPhone › Minis · 全盘访问未启用";
     } else {
         _pathLabel.text = [self relativePath];
@@ -997,13 +1013,21 @@ static id mpPickerLegacyHook(id self, SEL _cmd, NSArray *types, NSInteger mode) 
     BOOL isDir = [self mpgIsDir:url];
     NSString *name = url.lastPathComponent;
     BOOL fsRoot = [url.path isEqualToString:@"/"];
-    cell.textLabel.text = fsRoot ? @"整个文件系统" : name;
+    BOOL iCloud = [url.path containsString:@"Mobile Documents"];
+    BOOL appData = [url.path hasSuffix:@"Data/Application"];
+    cell.textLabel.text = fsRoot ? @"整个文件系统"
+                        : iCloud ? @"iCloud Drive"
+                        : appData ? @"所有 App 数据"
+                        : name;
 
-    if (fsRoot) {
-        cell.imageView.image = [UIImage systemImageNamed:@"externaldrive.fill"];
+    if (fsRoot || iCloud || appData) {
+        cell.imageView.image = [UIImage systemImageNamed:
+            fsRoot ? @"externaldrive.fill" : iCloud ? @"icloud.fill" : @"square.grid.2x2.fill"];
         cell.imageView.tintColor = [UIColor systemGreenColor];
         cell.textLabel.textColor = [UIColor labelColor];
-        cell.detailTextLabel.text = @"浏览并挂载任意文件夹";
+        cell.detailTextLabel.text = fsRoot ? @"浏览并挂载任意文件夹"
+                                  : iCloud ? @"iCloud 云盘本地文件"
+                                  : @"各 App 的文档目录";
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
     } else if (isDir) {
