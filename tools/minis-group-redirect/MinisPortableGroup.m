@@ -1084,15 +1084,19 @@ static NSString * const kMPGAppsView = @"/.mpg-apps-view";
         return;
     }
     NSURL *up = [_current URLByDeletingLastPathComponent];
-    // "/" has no parent — going back from the filesystem ceiling lands home.
-    if ([up.path isEqualToString:_current.path]) up = _root;
     // The container parent can't be listed — bounce to the aggregate view.
     if ([up.path isEqualToString:@"/var/mobile/Containers/Data/Application"] ||
         [up.path isEqualToString:@"/private/var/mobile/Containers/Data/Application"]) {
         up = [NSURL fileURLWithPath:kMPGAppsView];
+    } else if ([up.path isEqualToString:_current.path]) {
+        // Filesystem ceiling — nowhere higher to go.
+        up = _root;
+    } else if (![up.path hasPrefix:_root.path] &&
+               !mpgPathCovered(up.path)) {
+        // Intermediate dirs outside any consumed extension are unlistable
+        // dead zones — never climb into them, bounce straight home.
+        up = _root;
     }
-    if (!_escalated && ![up.path hasPrefix:_root.path] &&
-        ![up.path isEqualToString:kMPGAppsView]) up = _root;
     _current = up;
     [self reload];
 }
