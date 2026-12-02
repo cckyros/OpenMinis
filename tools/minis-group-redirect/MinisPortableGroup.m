@@ -222,6 +222,24 @@ static id mpInitSuiteHook(id self, SEL _cmd, NSString *suiteName) {
     return ((id (*)(id, SEL, NSString *))gOrigSuite)(self, _cmd, suiteName);
 }
 
+/// Sandbox-local files need no security scope, yet the stock implementation
+/// returns NO for them (they are simply not scope-tracked) — and the mount
+/// pipeline treats NO as fatal during activation. Report success whenever
+/// the URL is already readable, which is precisely what "access" means.
+/// External URLs are unreadable without a real scope and fall through to
+/// the original implementation, so genuine security-scope flows (and the
+/// copy-mode attachment picker) are untouched.
+static IMP gOrigStartScope = NULL;
+
+static BOOL mpStartScopeHook(id self, SEL _cmd) {
+    id path = ((id (*)(id, SEL))objc_msgSend)(self, @selector(path));
+    if ([path isKindOfClass:[NSString class]] && [(NSString *)path length] &&
+        [[NSFileManager defaultManager] isReadableFileAtPath:(NSString *)path]) {
+        return YES;
+    }
+    return ((BOOL (*)(id, SEL))gOrigStartScope)(self, _cmd);
+}
+
 // MARK: - Picker content-type helpers
 
 /// Backup (.minisbak) detection — superset of the reference logic: matches
@@ -669,6 +687,22 @@ static void minisPortableGroupInstall(void) {
         if (m2) {
             IMP old = method_setImplementation(m2, (IMP)mpInitSuiteHook);
             gOrigSuite = old;
+        }
+
+        // startAccessingSecurityScopedResource — class_addMethod first so we
+        // only ever override on NSURL itself, never on a shared superclass.
+        Class nsurl = objc_getClass("NSURL");
+        SEL ss = @selector(startAccessingSecurityScopedResource);
+        Method sm = class_getInstanceMethod(nsurl, ss);
+        if (sm) {
+            IMP inherited = method_getImplementation(sm);
+            const char *enc = method_getTypeEncoding(sm);
+            if (class_addMethod(nsurl, ss, (IMP)mpStartScopeHook, enc)) {
+                gOrigStartScope = inherited;
+            } else {
+                gOrigStartScope = method_setImplementation(
+                    class_getInstanceMethod(nsurl, ss), (IMP)mpStartScopeHook);
+            }
         }
 
         // 2) Discover + select the real app group (needs gOrigContainer for
