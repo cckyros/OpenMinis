@@ -252,7 +252,9 @@ static NSString *mpgContainerRoot(NSString *path) {
                   @"/var/mobile/Containers/Data/PluginKitPlugin",
                   @"/var/mobile/Containers/Data/InternalDaemon",
                   @"/var/containers/Shared/SystemGroup",
-                  @"/var/containers/Data/System"];
+                  @"/var/containers/Data/System",
+                  @"/var/containers/Bundle/Application",
+                  @"/var/mobile/Containers/Bundle/Application"];
     });
     for (NSString *b in bases) {
         NSString *prefix = [b stringByAppendingString:@"/"];
@@ -341,7 +343,9 @@ static void mpgTryEscalate(void) {
         mpgWQAltFlags = (v.majorVersion == 26);
         NSArray *targets = @[@"/var/mobile/Containers/Shared/AppGroup",
                              @"/var/containers/Shared/SystemGroup",
-                             @"/var/containers/Data/System"];
+                             @"/var/containers/Data/System",
+                             @"/var/containers/Bundle/Application",
+                             @"/var/mobile/Containers/Bundle/Application"];
         for (NSString *t in targets) mpgEscalatePath(t);
         // Ledger replay: containers the app's browser verified earlier are
         // re-escalated in THIS process (extensions never cross processes).
@@ -418,6 +422,44 @@ static void mpgFindLocalStorage(void) {
             }
         }
     });
+}
+
+/// Resolve an app's DATA container from its bundle identifier via a plain
+/// MCM path query (no exploit flags). The right container class is probed
+/// once and cached — candidate values cover the known MCM class space.
+static NSString *mpgResolveAppContainer(NSString *bid) {
+    static int cachedClass = -1;
+    if (!bid.length) return nil;
+    void *mgr = dlopen("/usr/lib/system/libsystem_containermanager.dylib",
+                       RTLD_NOW | RTLD_LOCAL);
+    if (!mgr) return nil;
+    mpCQCreate qcreate = (mpCQCreate)dlsym(mgr, "container_query_create");
+    mpCQSetClass qsetclass = (mpCQSetClass)dlsym(mgr, "container_query_set_class");
+    mpCQSetIds qsetids = (mpCQSetIds)dlsym(mgr, "container_query_set_group_identifiers");
+    mpCQSingleResult qresult = (mpCQSingleResult)dlsym(mgr, "container_query_get_single_result");
+    mpCQFree qfree = (mpCQFree)dlsym(mgr, "container_query_free");
+    NSString *found = nil;
+    if (qcreate && qsetclass && qsetids && qresult && qfree) {
+        int classes[] = {2, 3, 1, 8, 9};
+        for (int i = -1; i < 5 && !found; i++) {
+            int cls = (i == -1) ? cachedClass : classes[i];
+            if (cls < 0) continue;
+            void *query = qcreate();
+            if (!query) break;
+            qsetclass(query, (uint64_t)cls);
+            qsetids(query, xpc_string_create(bid.UTF8String));
+            xpc_object_t result = (__bridge xpc_object_t)qresult(query);
+            const char *p = result ? xpc_dictionary_get_string(result, "path") : NULL;
+            if (!p && result) p = xpc_dictionary_get_string(result, "Path");
+            if (p && strstr(p, "/Data/Application/")) {
+                found = @(p);
+                cachedClass = cls;
+            }
+            qfree(query);
+        }
+    }
+    dlclose(mgr);
+    return found;
 }
 
 // MARK: - Local fallback roots
@@ -803,13 +845,16 @@ static id mpPickerLegacyHook(id self, SEL _cmd, NSArray *types, NSInteger mode) 
 // Sentinel URL for the synthetic "On My iPhone" aggregate view — never a
 // real path; reload/didSelect/cellForRow special-case it.
 static NSString * const kMPGAppsView = @"/.mpg-apps-view";
+// Pseudo-path prefix carrying a bundle ID — resolved to the real data
+// container lazily on tap.
+static NSString * const kMPGBidPrefix = @"/.mpg-bid/";
 
 @implementation MPGFolderBrowser {
     __weak UIViewController *_host;
     NSURL *_root;
     NSURL *_current;
     NSArray<NSURL *> *_entries;   // folders first, then files — both sorted
-    NSDictionary *_appNameMap;    // container path -> app display name
+    NSMutableDictionary *_appNameMap;  // path (real or pseudo) -> display name
     UITableView *_table;
     UILabel *_titleLabel;
     UILabel *_pathLabel;
@@ -1028,6 +1073,37 @@ static int mpgMIAppCount = 0;
             }
         }
         if (mi) dlclose(mi);
+    }
+
+    if (urls.count == 0) {
+        // Last resort: read every app bundle's Info.plist inside the Bundle
+        // containers (reachable via the bundle-container extension). Entries
+        // carry pseudo URLs; the data container is resolved lazily on tap.
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSArray *bases = @[@"/var/containers/Bundle/Application",
+                           @"/var/mobile/Containers/Bundle/Application"];
+        for (NSString *base in bases) {
+            for (NSString *uuid in [fm contentsOfDirectoryAtPath:base error:nil] ?: @[]) {
+                NSString *dir = [base stringByAppendingPathComponent:uuid];
+                for (NSString *leaf in [fm contentsOfDirectoryAtPath:dir error:nil] ?: @[]) {
+                    if (![leaf.pathExtension isEqualToString:@"app"]) continue;
+                    NSString *pl = [[dir stringByAppendingPathComponent:leaf]
+                                    stringByAppendingPathComponent:@"Info.plist"];
+                    NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:pl];
+                    NSString *bid = info[@"CFBundleIdentifier"];
+                    if (!bid.length) continue;
+                    NSString *name = info[@"CFBundleDisplayName"];
+                    if (![name isKindOfClass:[NSString class]] || !name.length)
+                        name = info[@"CFBundleName"];
+                    if (![name isKindOfClass:[NSString class]] || !name.length) name = bid;
+                    NSString *fake = [kMPGBidPrefix stringByAppendingString:bid];
+                    if (names[fake]) continue;
+                    [urls addObject:[NSURL fileURLWithPath:fake]];
+                    names[fake] = name;
+                    mpgMIAppCount++;
+                }
+            }
+        }
     }
 
     _appNameMap = names;
@@ -1299,7 +1375,8 @@ static int mpgMIAppCount = 0;
     }
     NSURL *url = _entries[(NSUInteger)indexPath.row];
     BOOL sentinel = [url.path isEqualToString:kMPGAppsView];
-    BOOL isDir = sentinel || [self mpgIsDir:url];
+    BOOL pseudoBid = [url.path hasPrefix:kMPGBidPrefix];
+    BOOL isDir = sentinel || pseudoBid || [self mpgIsDir:url];
     NSString *name = _appNameMap[url.path] ?: url.lastPathComponent;
     BOOL fsRoot = [url.path isEqualToString:@"/"];
     BOOL iCloud = [url.path containsString:@"Mobile Documents"];
@@ -1357,6 +1434,16 @@ static int mpgMIAppCount = 0;
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     NSURL *url = _entries[(NSUInteger)indexPath.row];
     BOOL sentinel = [url.path isEqualToString:kMPGAppsView];
+    // Pseudo bundle-ID entries: resolve the real data container via MCM,
+    // then fall through to normal escalation + navigation.
+    if ([url.path hasPrefix:kMPGBidPrefix]) {
+        NSString *bid = [url.path substringFromIndex:kMPGBidPrefix.length];
+        NSString *real = mpgResolveAppContainer(bid);
+        if (!real.length) return;
+        NSString *disp = _appNameMap[url.path];
+        url = [NSURL fileURLWithPath:real isDirectory:YES];
+        if (disp.length) _appNameMap[url.path] = disp;
+    }
     // Lazy escalation BEFORE the isDir probe: without the extension even
     // stat may be denied on foreign containers. Extensions are subtree-
     // scoped, so normalize to the container-level root first.
