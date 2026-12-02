@@ -9,7 +9,11 @@ on:
 
 jobs:
   build:
-    runs-on: macos-13
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-13, macos-14, macos-15, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
@@ -18,5 +22,5 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: MinisPortableGroup-dylib
+          name: MinisPortableGroup-dylib-${{ matrix.os }}
           path: tools/minis-group-redirect/MinisPortableGroup.dylib
