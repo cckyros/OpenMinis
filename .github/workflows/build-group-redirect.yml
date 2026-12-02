@@ -13,10 +13,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build MinisGroupRedirect.dylib
+      - name: Build MinisPortableGroup.dylib
         run: bash tools/minis-group-redirect/build.sh
 
       - uses: actions/upload-artifact@v4
         with:
-          name: MinisGroupRedirect-dylib
-          path: tools/minis-group-redirect/MinisGroupRedirect.dylib
+          name: MinisPortableGroup-dylib
+          path: tools/minis-group-redirect/MinisPortableGroup.dylib
