@@ -321,9 +321,18 @@ static void mpgLedgerRecord(NSString *path) {
 /// Request + consume a worse_query extension for ONE container path, then
 /// VERIFY by actually reading it — consume() returning positive proves
 /// nothing (the token may cover the symlink's unresolved target).
+/// worse_query only issues extensions for MCM-managed container paths —
+/// anything else can never verify, and bogus entries (e.g. "/" from an
+/// older build's stat-based false positive) would poison mpgPathCovered.
+static BOOL mpgIsContainerPath(NSString *path) {
+    return [path hasPrefix:@"/var/mobile/Containers/"] ||
+           [path hasPrefix:@"/var/containers/"];
+}
+
 static void mpgEscalatePath(NSString *path) {
     if (!mpgWQGroup || !path.length) return;
     path = mpgCanonicalVarPath(path);
+    if (!mpgIsContainerPath(path)) return;
     if (!mpgConsumedPaths) mpgConsumedPaths = [NSMutableSet set];
     if (mpgPathCovered(path)) return;
     int64_t h = mpgWorseQuery(path, mpgWQGroup, mpgWQAltFlags);
@@ -346,12 +355,18 @@ static void mpgEscalatePath(NSString *path) {
 /// "/" and /var/mobile/Library can NEVER be granted — don't waste queries.
 /// Individual app containers are escalated lazily on navigation.
 static void mpgTryEscalate(void) {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
+    // Group resolution MUST stay outside dispatch_once: at dyld time it can
+    // race containermanagerd and return nil — an early return inside once
+    // would permanently disable escalation for the process (seen live:
+    // subtitle stuck at "未生效 (0)"). Retry cheaply until it resolves.
+    if (!mpgWQGroup) {
         NSString *group = mpSelectGroup();
         if (!group) group = mpEntitledGroups().firstObject;
-        if (!group) return;
-        mpgWQGroup = group;
+        if (group) mpgWQGroup = group;
+    }
+    if (!mpgWQGroup) return;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
         NSOperatingSystemVersion v = [[NSProcessInfo processInfo] operatingSystemVersion];
         mpgWQAltFlags = (v.majorVersion == 26);
         NSArray *targets = @[@"/var/mobile/Containers/Shared/AppGroup",
