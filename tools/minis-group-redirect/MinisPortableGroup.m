@@ -160,6 +160,7 @@ typedef void (*mpCQSetFlags)(void *, uint64_t);
 typedef void (*mpCQSetPart)(void *, uint64_t);
 typedef void *(*mpCQSingleResult)(void *);
 typedef void (*mpCQFree)(void *);
+typedef const char *(*mpCGetPath)(void *);
 typedef char *(*mpCMCopyToken)(void *);
 typedef int64_t (*mpExtConsume)(const char *);
 
@@ -231,11 +232,21 @@ static NSMutableSet *mpgConsumedPaths = nil;
 static NSString *mpgWQGroup = nil;
 static BOOL mpgWQAltFlags = NO;
 
+/// Strip `/private` from `/private/var/...` so prefix comparisons match
+/// regardless of whether a path came through the `/var` symlink.
+static NSString *mpgCanonicalVarPath(NSString *path) {
+    if ([path hasPrefix:@"/private/var/"]) {
+        return [path substringFromIndex:8];
+    }
+    return path;
+}
+
 /// True when path is already inside a consumed extension's subtree.
 static BOOL mpgPathCovered(NSString *path) {
+    NSString *norm = mpgCanonicalVarPath(path);
     for (NSString *c in mpgConsumedPaths) {
-        if ([path isEqualToString:c] ||
-            [path hasPrefix:[c stringByAppendingString:@"/"]]) return YES;
+        if ([norm isEqualToString:c] ||
+            [norm hasPrefix:[c stringByAppendingString:@"/"]]) return YES;
     }
     return NO;
 }
@@ -256,15 +267,16 @@ static NSString *mpgContainerRoot(NSString *path) {
                   @"/var/containers/Bundle/Application",
                   @"/var/mobile/Containers/Bundle/Application"];
     });
+    NSString *norm = mpgCanonicalVarPath(path);
     for (NSString *b in bases) {
         NSString *prefix = [b stringByAppendingString:@"/"];
-        if ([path hasPrefix:prefix]) {
-            NSString *rest = [path substringFromIndex:prefix.length];
+        if ([norm hasPrefix:prefix]) {
+            NSString *rest = [norm substringFromIndex:prefix.length];
             NSString *first = [rest componentsSeparatedByString:@"/"].firstObject;
             if (first.length) return [prefix stringByAppendingString:first];
         }
     }
-    return path;
+    return norm;
 }
 
 static NSString *mpgGroupRootPath(void) {
@@ -311,15 +323,16 @@ static void mpgLedgerRecord(NSString *path) {
 /// nothing (the token may cover the symlink's unresolved target).
 static void mpgEscalatePath(NSString *path) {
     if (!mpgWQGroup || !path.length) return;
+    path = mpgCanonicalVarPath(path);
     if (!mpgConsumedPaths) mpgConsumedPaths = [NSMutableSet set];
     if (mpgPathCovered(path)) return;
     int64_t h = mpgWorseQuery(path, mpgWQGroup, mpgWQAltFlags);
     if (h <= 0) h = mpgWorseQuery(path, mpgWQGroup, !mpgWQAltFlags);
     if (h <= 0) { mpgWQLastErr = (int)h; return; }
-    // Verification probe: a real directory read through the extension.
+    // Verification probe: a real directory listing through the extension
+    // (fileExistsAtPath can succeed via stat even when listing is denied).
     if ([[NSFileManager defaultManager] contentsOfDirectoryAtPath:path
-                                                          error:nil] != nil ||
-        [[NSFileManager defaultManager] fileExistsAtPath:path]) {
+                                                          error:nil] != nil) {
         [mpgConsumedPaths addObject:path];
         mpgWQSuccessCount++;
         mpgEscalatedFS = YES;
@@ -381,16 +394,16 @@ static void mpgFindLocalStorage(void) {
             mpCQSetClass qsetclass = (mpCQSetClass)dlsym(mgr, "container_query_set_class");
             mpCQSetIds qsetids = (mpCQSetIds)dlsym(mgr, "container_query_set_group_identifiers");
             mpCQSingleResult qresult = (mpCQSingleResult)dlsym(mgr, "container_query_get_single_result");
+            mpCGetPath cgetpath = (mpCGetPath)dlsym(mgr, "container_get_path");
             mpCQFree qfree = (mpCQFree)dlsym(mgr, "container_query_free");
-            if (qcreate && qsetclass && qsetids && qresult && qfree) {
+            if (qcreate && qsetclass && qsetids && qresult && cgetpath && qfree) {
                 void *query = qcreate();
                 if (query) {
                     qsetclass(query, 7);
                     xpc_object_t ident = xpc_string_create(gid.UTF8String);
                     qsetids(query, ident);
-                    xpc_object_t result = (__bridge xpc_object_t)qresult(query);
-                    const char *p = result ? xpc_dictionary_get_string(result, "path") : NULL;
-                    if (!p && result) p = xpc_dictionary_get_string(result, "Path");
+                    void *result = qresult(query);
+                    const char *p = result ? cgetpath(result) : NULL;
                     if (p) groupRoot = [NSURL fileURLWithPath:@(p) isDirectory:YES];
                     qfree(query);
                 }
@@ -435,11 +448,12 @@ static NSString *mpgResolveAppContainer(NSString *bid) {
     if (!mgr) return nil;
     mpCQCreate qcreate = (mpCQCreate)dlsym(mgr, "container_query_create");
     mpCQSetClass qsetclass = (mpCQSetClass)dlsym(mgr, "container_query_set_class");
-    mpCQSetIds qsetids = (mpCQSetIds)dlsym(mgr, "container_query_set_group_identifiers");
+    mpCQSetIds qsetids = (mpCQSetIds)dlsym(mgr, "container_query_set_identifiers");
     mpCQSingleResult qresult = (mpCQSingleResult)dlsym(mgr, "container_query_get_single_result");
+    mpCGetPath cgetpath = (mpCGetPath)dlsym(mgr, "container_get_path");
     mpCQFree qfree = (mpCQFree)dlsym(mgr, "container_query_free");
     NSString *found = nil;
-    if (qcreate && qsetclass && qsetids && qresult && qfree) {
+    if (qcreate && qsetclass && qsetids && qresult && cgetpath && qfree) {
         int classes[] = {2, 3, 1, 8, 9};
         for (int i = -1; i < 5 && !found; i++) {
             int cls = (i == -1) ? cachedClass : classes[i];
@@ -447,10 +461,11 @@ static NSString *mpgResolveAppContainer(NSString *bid) {
             void *query = qcreate();
             if (!query) break;
             qsetclass(query, (uint64_t)cls);
-            qsetids(query, xpc_string_create(bid.UTF8String));
-            xpc_object_t result = (__bridge xpc_object_t)qresult(query);
-            const char *p = result ? xpc_dictionary_get_string(result, "path") : NULL;
-            if (!p && result) p = xpc_dictionary_get_string(result, "Path");
+            xpc_object_t ids = xpc_array_create(NULL, 0);
+            xpc_array_set_string(ids, XPC_ARRAY_APPEND, bid.UTF8String);
+            qsetids(query, ids);
+            void *result = qresult(query);
+            const char *p = result ? cgetpath(result) : NULL;
             if (p && strstr(p, "/Data/Application/")) {
                 found = @(p);
                 cachedClass = cls;
@@ -1116,11 +1131,14 @@ static int mpgMIAppCount = 0;
     NSString *root = _root.path;
     NSString *cur = _current.path;
     if ([cur isEqualToString:kMPGAppsView]) return @"所有 App";
-    if (mpgLocalStoragePath && [cur hasPrefix:mpgLocalStoragePath]) {
+    if (mpgLocalStoragePath) {
         if ([cur isEqualToString:mpgLocalStoragePath]) return @"我的 iPhone 根目录";
-        NSString *rel = [[cur substringFromIndex:mpgLocalStoragePath.length + 1]
-            stringByReplacingOccurrencesOfString:@"/" withString:@" › "];
-        return [NSString stringWithFormat:@"我的 iPhone 根目录 › %@", rel];
+        NSString *lsPrefix = [mpgLocalStoragePath stringByAppendingString:@"/"];
+        if ([cur hasPrefix:lsPrefix]) {
+            NSString *rel = [[cur substringFromIndex:lsPrefix.length]
+                stringByReplacingOccurrencesOfString:@"/" withString:@" › "];
+            return [NSString stringWithFormat:@"我的 iPhone 根目录 › %@", rel];
+        }
     }
     for (NSString *p in _appNameMap) {
         if ([cur isEqualToString:p]) return _appNameMap[p];
@@ -1408,11 +1426,19 @@ static int mpgMIAppCount = 0;
         cell.imageView.image = [UIImage systemImageNamed:isApp ? @"app.fill" : @"folder.fill"];
         cell.imageView.tintColor = isApp ? [UIColor systemIndigoColor] : [UIColor systemBlueColor];
         cell.textLabel.textColor = [UIColor labelColor];
-        NSInteger count = [[[NSFileManager defaultManager]
-            contentsOfDirectoryAtURL:url includingPropertiesForKeys:nil
-                             options:NSDirectoryEnumerationSkipsHiddenFiles
-                               error:nil] count];
-        cell.detailTextLabel.text = count ? [NSString stringWithFormat:@"%ld 项", (long)count] : @"空";
+        if (pseudoBid) {
+            cell.detailTextLabel.text = [url.path substringFromIndex:kMPGBidPrefix.length];
+        } else {
+            NSArray *children = [[NSFileManager defaultManager]
+                contentsOfDirectoryAtURL:url includingPropertiesForKeys:nil
+                                 options:NSDirectoryEnumerationSkipsHiddenFiles
+                                   error:nil];
+            cell.detailTextLabel.text = children == nil
+                ? @"点击打开"
+                : (children.count
+                   ? [NSString stringWithFormat:@"%lu 项", (unsigned long)children.count]
+                   : @"空");
+        }
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
     } else {

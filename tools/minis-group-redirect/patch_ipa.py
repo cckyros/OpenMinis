@@ -12,6 +12,9 @@ import plistlib
 import sys
 import zipfile
 
+if len(sys.argv) < 3:
+    sys.exit("Usage: python patch_ipa.py <input.ipa> <output.ipa> [group_id]")
+
 SRC = sys.argv[1]
 DST = sys.argv[2]
 NEW_GROUP = sys.argv[3] if len(sys.argv) > 3 else "group.fumeijun.top"
@@ -35,7 +38,7 @@ binpatched = False
 MAIN_BINARY = "Payload/Minis.app/Minis"
 VAL_OFFSET = 0x20358C  # file offset of the validator in 1.17(15) arm64
 VAL_EXPECT = bytes.fromhex("ff8302d1fc6f04a9")  # sub sp,sp,#0xa0; stp x28,x27,...
-VAL_PATCH = bytes.fromhex("00000052c0035fd6")  # mov w0, #0 ; ret
+VAL_PATCH = bytes.fromhex("00008052c0035fd6")  # mov w0, #0 ; ret
 
 with zipfile.ZipFile(SRC) as zin, zipfile.ZipFile(DST, "w") as zout:
     for item in zin.infolist():
