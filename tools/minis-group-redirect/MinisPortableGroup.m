@@ -64,6 +64,9 @@ static IMP gOrigSuite = NULL;
 static IMP gOrigPickerCopy = NULL;    // initForOpeningContentTypes:asCopy:
 static IMP gOrigPickerTypes = NULL;   // initForOpeningContentTypes:
 static IMP gOrigPickerLegacy = NULL;  // initWithDocumentTypes:inMode:
+static IMP gOrigLoadView = NULL;      // loadView (folder-picker browser)
+static char kMPGFolderPickerKey;      // assoc: instance is the mount picker
+static char kMPGBrowserKey;           // assoc: browser object on the VC
 
 // MARK: - Small helpers
 
@@ -286,6 +289,12 @@ static BOOL mpListHasBackup(NSArray *types) {
     return NO;
 }
 
+/// True only for the mount picker: exactly one content type, public.folder.
+static BOOL mpIsMountFolderPicker(NSArray *types) {
+    return [types isKindOfClass:[NSArray class]] && types.count == 1 &&
+           mpListHasType(types, kFolderTypeID);
+}
+
 // MARK: - Swizzled picker initializers
 
 static id mpPickerCopyHook(id self, SEL _cmd, NSArray *types, BOOL asCopy) {
@@ -370,16 +379,6 @@ static id mpPickerLegacyHook(id self, SEL _cmd, NSArray *types, NSInteger mode) 
 // directory — the same location Files shows as "On My iPhone › Minis" when
 // UIFileSharingEnabled is set. Sandbox-local URLs need no security scope,
 // so the app's bookmark / activate / bind-mount pipeline works unmodified.
-
-static char kMPGFolderPickerKey;
-static char kMPGBrowserKey;
-static IMP gOrigLoadView = NULL;
-
-/// True only for the mount picker: exactly one content type, public.folder.
-static BOOL mpIsMountFolderPicker(NSArray *types) {
-    return [types isKindOfClass:[NSArray class]] && types.count == 1 &&
-           mpListHasType(types, kFolderTypeID);
-}
 
 @interface MPGFolderBrowser : NSObject <UITableViewDataSource, UITableViewDelegate>
 - (instancetype)initWithHostVC:(UIViewController *)vc;
