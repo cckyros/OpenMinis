@@ -1,0 +1,22 @@
+name: build-group-redirect
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "tools/minis-group-redirect/**"
+      - ".github/workflows/build-group-redirect.yml"
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build MinisGroupRedirect.dylib
+        run: bash tools/minis-group-redirect/build.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MinisGroupRedirect-dylib
+          path: tools/minis-group-redirect/MinisGroupRedirect.dylib
