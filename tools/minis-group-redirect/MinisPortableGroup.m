@@ -64,9 +64,8 @@ static IMP gOrigSuite = NULL;
 static IMP gOrigPickerCopy = NULL;    // initForOpeningContentTypes:asCopy:
 static IMP gOrigPickerTypes = NULL;   // initForOpeningContentTypes:
 static IMP gOrigPickerLegacy = NULL;  // initWithDocumentTypes:inMode:
-static IMP gOrigLoadView = NULL;      // loadView (folder-picker browser)
-static char kMPGFolderPickerKey;      // assoc: instance is the mount picker
 static char kMPGBrowserKey;           // assoc: browser object on the VC
+static char kMPGSubDelegateKey;       // assoc: delegate on the substitute VC
 
 // MARK: - Small helpers
 
@@ -313,6 +312,92 @@ static BOOL mpIsMountFolderPicker(NSArray *types) {
            mpListHasType(types, kFolderTypeID);
 }
 
+// MARK: - Substitute picker class (mount flow)
+//
+// The first custom-browser attempt replaced loadView on the real picker, but
+// the remote picker view is injected asynchronously AFTER the view loads and
+// covered the browser. Instead, the initializers below substitute the whole
+// object: a runtime-created UIDocumentPickerViewController subclass whose
+// initializers bypass the picker machinery entirely (initialized as a plain
+// UIViewController), so no remote service connection is ever established.
+// isKindOfClass still passes for the SwiftUI representable; delegate and
+// allowsMultipleSelection are backed by associated objects so they never
+// touch the missing internal picker state.
+
+static IMP gBaseVCInitNib = NULL;
+
+static id mpgSubInitCopy(id self, SEL _cmd, NSArray *types, BOOL asCopy) {
+    return ((id (*)(id, SEL, id, id))gBaseVCInitNib)(
+        self, @selector(initWithNibName:bundle:), nil, nil);
+}
+
+static id mpgSubInitTypes(id self, SEL _cmd, NSArray *types) {
+    return ((id (*)(id, SEL, id, id))gBaseVCInitNib)(
+        self, @selector(initWithNibName:bundle:), nil, nil);
+}
+
+static void mpgSubSetDelegate(id self, SEL _cmd, id del) {
+    objc_setAssociatedObject(self, &kMPGSubDelegateKey, del, OBJC_ASSOCIATION_ASSIGN);
+}
+
+static id mpgSubDelegate(id self, SEL _cmd) {
+    return objc_getAssociatedObject(self, &kMPGSubDelegateKey);
+}
+
+static void mpgSubSetMulti(id self, SEL _cmd, BOOL value) { /* swallow */ }
+static BOOL mpgSubMulti(id self, SEL _cmd) { return NO; }
+
+// Defined further down; builds the sandbox browser as the VC's view.
+static void mpgSubLoadView(id self, SEL _cmd);
+
+static Class mpgBrowserPickerClass(void) {
+    static Class cls = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Class base = NSClassFromString(@"UIDocumentPickerViewController");
+        Class uivc = NSClassFromString(@"UIViewController");
+        if (!base || !uivc) return;
+        gBaseVCInitNib = class_getMethodImplementation(uivc, @selector(initWithNibName:bundle:));
+        if (!gBaseVCInitNib) return;
+
+        Class sub = objc_allocateClassPair(base, "MPGFolderPicker", 0);
+        if (!sub) return;
+        Method m;
+        m = class_getInstanceMethod(base, @selector(initForOpeningContentTypes:asCopy:));
+        if (m) class_addMethod(sub, @selector(initForOpeningContentTypes:asCopy:),
+                               (IMP)mpgSubInitCopy, method_getTypeEncoding(m));
+        m = class_getInstanceMethod(base, @selector(initForOpeningContentTypes:));
+        if (m) class_addMethod(sub, @selector(initForOpeningContentTypes:),
+                               (IMP)mpgSubInitTypes, method_getTypeEncoding(m));
+        class_addMethod(sub, @selector(setDelegate:), (IMP)mpgSubSetDelegate, "v@:@");
+        class_addMethod(sub, @selector(delegate), (IMP)mpgSubDelegate, "@@:");
+        class_addMethod(sub, @selector(setAllowsMultipleSelection:), (IMP)mpgSubSetMulti, "v@:B");
+        class_addMethod(sub, @selector(allowsMultipleSelection), (IMP)mpgSubMulti, "B@:");
+        class_addMethod(sub, @selector(loadView), (IMP)mpgSubLoadView, "v@:");
+        objc_registerClassPair(sub);
+        cls = sub;
+    });
+    return cls;
+}
+
+/// Fresh substitute picker instance, or nil when the runtime class is
+/// unavailable (caller falls back to the original picker path).
+static id mpgMakeBrowserPicker(NSArray *types) {
+    Class cls = mpgBrowserPickerClass();
+    if (!cls) return nil;
+    id obj = ((id (*)(id, SEL))objc_msgSend)((id)cls, @selector(alloc));
+    if (!obj) return nil;
+    return ((id (*)(id, SEL, id, BOOL))objc_msgSend)(
+        obj, @selector(initForOpeningContentTypes:asCopy:), types, NO);
+}
+
+/// Balance the unconsumed +alloc reference of the object being replaced:
+/// ARC's init convention treats the receiver as consumed, so dropping it
+/// without a release would leak one empty picker per substitution.
+static void mpgConsumeUnneeded(id obj) {
+    ((void (*)(id, SEL))objc_msgSend)(obj, NSSelectorFromString(@"release"));
+}
+
 // MARK: - Swizzled picker initializers
 
 static id mpPickerCopyHook(id self, SEL _cmd, NSArray *types, BOOL asCopy) {
@@ -324,17 +409,21 @@ static id mpPickerCopyHook(id self, SEL _cmd, NSArray *types, BOOL asCopy) {
     BOOL attach = mpIsAttachmentList(types);
     BOOL folder = mpListHasType(types, kFolderTypeID);
 
-    // The mount picker (exactly [.folder]) gets the in-app browser: the
-    // system picker's in-place grant is dead on resigned builds.
-    if (!backup && !attach && mpIsMountFolderPicker(types)) {
-        objc_setAssociatedObject(self, &kMPGFolderPickerKey, @YES,
-                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-
     // Backup/attachment pickers: force copy + broadened type list (reference
     // behavior). Folder pickers: force IN-PLACE opening so the returned URL
     // carries a usable security scope for bookmark-based mounts. Everything
     // else passes through untouched.
+    // Mount picker (exactly [.folder]): substitute the whole object with the
+    // machinery-free browser picker — the system picker's in-place grant is
+    // dead on resigned builds and its remote view cannot be suppressed.
+    if (!backup && !attach && mpIsMountFolderPicker(types)) {
+        id replacement = mpgMakeBrowserPicker(types);
+        if (replacement) {
+            mpgConsumeUnneeded(self);
+            return replacement;
+        }
+    }
+
     BOOL outCopy;
     if (backup || attach) {
         outCopy = YES;
@@ -361,12 +450,14 @@ static id mpPickerTypesHook(id self, SEL _cmd, NSArray *types) {
                 mpCompatibleTypes(types), YES);
         }
         if (folder) {
-            // Guarantee in-place opening for folder pickers (mount flow),
-            // and flag single-folder pickers for the custom browser.
             if (mpIsMountFolderPicker(types)) {
-                objc_setAssociatedObject(self, &kMPGFolderPickerKey, @YES,
-                                         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                id replacement = mpgMakeBrowserPicker(types);
+                if (replacement) {
+                    mpgConsumeUnneeded(self);
+                    return replacement;
+                }
             }
+            // Guarantee in-place opening for other folder pickers.
             return ((id (*)(id, SEL, id, BOOL))gOrigPickerCopy)(
                 self, @selector(initForOpeningContentTypes:asCopy:), types, NO);
         }
@@ -605,23 +696,24 @@ static id mpPickerLegacyHook(id self, SEL _cmd, NSArray *types, NSInteger mode) 
 
 @end
 
-/// loadView replacement: folder-mount pickers never load the (broken) remote
-/// picker UI — they get the in-app sandbox browser instead. Everything else
-/// is delegated to the original implementation.
-static void mpLoadViewHook(id self, SEL _cmd) {
-    if ([objc_getAssociatedObject(self, &kMPGFolderPickerKey) boolValue]) {
-        MPGFolderBrowser *browser = [[MPGFolderBrowser alloc]
-            initWithHostVC:(UIViewController *)self];
-        UIView *view = [browser buildView];
-        if (view) {
-            ((void (*)(id, SEL, id))objc_msgSend)(self, @selector(setView:), view);
-            objc_setAssociatedObject(self, &kMPGBrowserKey, browser,
-                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            return;
-        }
+/// Substitute picker loadView: the view IS the sandbox browser. No remote
+/// picker machinery exists in this object, so nothing can cover it.
+static void mpgSubLoadView(id self, SEL _cmd) {
+    MPGFolderBrowser *browser = [[MPGFolderBrowser alloc]
+        initWithHostVC:(UIViewController *)self];
+    UIView *view = [browser buildView];
+    if (view) {
+        ((void (*)(id, SEL, id))objc_msgSend)(self, @selector(setView:), view);
+        objc_setAssociatedObject(self, &kMPGBrowserKey, browser,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    } else {
+        // Fall back to an empty plain view rather than crashing the sheet.
+        ((void (*)(id, SEL, id))objc_msgSend)(
+            self, @selector(setView:),
+            [[UIView alloc] initWithFrame:CGRectMake(0, 0, 100, 100)]);
     }
-    ((void (*)(id, SEL))gOrigLoadView)(self, _cmd);
 }
+
 
 // MARK: - Install
 
@@ -651,22 +743,6 @@ static void mpSwizzlePicker(Class picker) {
         gOrigPickerLegacy = old;
     }
 
-    // loadView — class_addMethod so we override ONLY on the picker class
-    // (loadView is usually inherited from the remote-VC superclass; blindly
-    // method_setImplementation on an inherited Method would corrupt every
-    // view controller in the process).
-    SEL lv = @selector(loadView);
-    Method lm = class_getInstanceMethod(picker, lv);
-    if (lm) {
-        IMP inherited = method_getImplementation(lm);
-        const char *enc = method_getTypeEncoding(lm);
-        if (class_addMethod(picker, lv, (IMP)mpLoadViewHook, enc)) {
-            gOrigLoadView = inherited;
-        } else {
-            gOrigLoadView = method_setImplementation(
-                class_getInstanceMethod(picker, lv), (IMP)mpLoadViewHook);
-        }
-    }
 }
 
 __attribute__((constructor))
