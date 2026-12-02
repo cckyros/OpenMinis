@@ -675,6 +675,19 @@ static id mpPickerLegacyHook(id self, SEL _cmd, NSArray *types, NSInteger mode) 
     UIViewController *vc = _host;
     NSURL *url = _current;
     if (!vc || !url) return;
+
+    // The app rejects mounts whose path string prefix-matches its own
+    // container (verified in the release binary: pure string comparison on
+    // URL.path, no symlink resolution). /var is a symlink to /private/var,
+    // so the SAME folder spelled /private/var/... never matches the
+    // /var/mobile/... prefixes the app compares against — while remaining
+    // the identical real directory for bookmarks, I/O and the bind mount.
+    NSString *path = url.path;
+    if ([path hasPrefix:@"/var/"]) {
+        url = [NSURL fileURLWithPath:[@"/private" stringByAppendingString:path]
+                         isDirectory:YES];
+    }
+
     id del = ((id (*)(id, SEL))objc_msgSend)(vc, @selector(delegate));
     SEL cb = @selector(documentPicker:didPickDocumentsAtURLs:);
     if (del && [del respondsToSelector:cb]) {
