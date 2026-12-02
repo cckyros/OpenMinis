@@ -735,7 +735,7 @@ static id mpPickerLegacyHook(id self, SEL _cmd, NSArray *types, NSInteger mode) 
         // Plain full-frame label: UITableView.backgroundView fills the table
         // bounds, so centered text lands in the middle without autolayout.
         UILabel *empty = [[UILabel alloc] init];
-        empty.text = @"空文件夹\n\n点上方「从系统导入」拷入文件\n或在文件 App 里整理后下拉刷新";
+        empty.text = @"空文件夹\n\n在文件 App 的「我的 iPhone › Minis」里\n整理文件夹后下拉刷新\n或点「从系统导入」直接挂载外部文件夹";
         empty.numberOfLines = 0;
         empty.textAlignment = NSTextAlignmentCenter;
         empty.textColor = [UIColor secondaryLabelColor];
@@ -789,47 +789,38 @@ static id mpPickerLegacyHook(id self, SEL _cmd, NSArray *types, NSInteger mode) 
 }
 
 - (void)importFromSystem {
-    UTType *item = [UTType typeWithIdentifier:@"public.item"];
     UTType *folder = [UTType typeWithIdentifier:@"public.folder"];
-    if (!item || !folder) return;
-    // Copy-mode picker works on resigned builds (no security scope needed —
-    // fileproviderd copies the items into our inbox). The bypass flag keeps
-    // our own substitution hook out of the way; the two-type list would not
-    // match the exactly-[folder] mount detection anyway.
+    if (!folder) return;
+    // In-place system picking (asCopy=NO): the URL points at the ORIGINAL
+    // folder — no copying, edits stay in sync. The bypass flag keeps our own
+    // substitution hook from intercepting this picker (its type list is
+    // exactly [public.folder], which would otherwise match mount detection).
     mpgBypassPickerHook = YES;
     UIDocumentPickerViewController *picker =
-        [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[item, folder]
-                                                                    asCopy:YES];
+        [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[folder]
+                                                                    asCopy:NO];
     mpgBypassPickerHook = NO;
     if (!picker) return;
-    picker.allowsMultipleSelection = YES;
+    picker.allowsMultipleSelection = NO;
     picker.delegate = self;
     [_host presentViewController:picker animated:YES completion:nil];
 }
 
 - (void)documentPicker:(UIDocumentPickerViewController *)controller
     didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
-    NSFileManager *fm = [NSFileManager defaultManager];
-    for (NSURL *src in urls) {
-        NSString *name = src.lastPathComponent;
-        if (name.length == 0) continue;
-        NSURL *dst = [_current URLByAppendingPathComponent:name];
-        NSInteger n = 2;
-        while ([fm fileExistsAtPath:dst.path]) {
-            NSString *base = [name stringByDeletingPathExtension];
-            NSString *ext = [name pathExtension];
-            NSString *renamed = ext.length
-                ? [NSString stringWithFormat:@"%@ (%ld).%@", base, (long)n, ext]
-                : [NSString stringWithFormat:@"%@ (%ld)", base, (long)n];
-            dst = [_current URLByAppendingPathComponent:renamed];
-            n++;
-        }
-        NSError *err = nil;
-        if (![fm moveItemAtURL:src toURL:dst error:&err]) {
-            [fm copyItemAtURL:src toURL:dst error:nil];
-        }
+    NSURL *url = urls.firstObject;
+    if (!url) return;
+    // Hand the original in-place URL straight back to the mount entry point —
+    // identical handoff to picking a sandbox folder in this browser. The
+    // picker grants security scope before returning, so the mount flow's
+    // immediate bookmark creation happens under the best conditions.
+    UIViewController *vc = _host;
+    id del = ((id (*)(id, SEL))objc_msgSend)(vc, @selector(delegate));
+    SEL cb = @selector(documentPicker:didPickDocumentsAtURLs:);
+    if (del && [del respondsToSelector:cb]) {
+        ((void (*)(id, SEL, id, id))objc_msgSend)(del, cb, vc, @[url]);
     }
-    [self reload];
+    [vc dismissViewControllerAnimated:YES completion:nil];
 }
 
 - (void)confirm {
