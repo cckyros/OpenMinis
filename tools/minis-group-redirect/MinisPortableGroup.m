@@ -226,6 +226,7 @@ static int64_t mpgWorseQuery(NSString *target, NSString *group, BOOL altFlags) {
 
 static BOOL mpgEscalatedFS = NO;
 static int mpgWQSuccessCount = 0;
+static int mpgWQLastErr = 0;   // last mpgWorseQuery failure stage (diagnostic)
 static NSMutableSet *mpgConsumedPaths = nil;
 static NSString *mpgWQGroup = nil;
 static BOOL mpgWQAltFlags = NO;
@@ -312,7 +313,7 @@ static void mpgEscalatePath(NSString *path) {
     if (mpgPathCovered(path)) return;
     int64_t h = mpgWorseQuery(path, mpgWQGroup, mpgWQAltFlags);
     if (h <= 0) h = mpgWorseQuery(path, mpgWQGroup, !mpgWQAltFlags);
-    if (h <= 0) return;
+    if (h <= 0) { mpgWQLastErr = (int)h; return; }
     // Verification probe: a real directory read through the extension.
     if ([[NSFileManager defaultManager] contentsOfDirectoryAtPath:path
                                                           error:nil] != nil ||
@@ -1096,7 +1097,7 @@ static NSString * const kMPGAppsView = @"/.mpg-apps-view";
     if (atRoot) {
         _pathLabel.text = _escalated
             ? [NSString stringWithFormat:@"我的 iPhone › Minis · 扩展已验证 ×%d", mpgWQSuccessCount]
-            : @"我的 iPhone › Minis · 扩展未生效";
+            : [NSString stringWithFormat:@"我的 iPhone › Minis · 扩展未生效 (%d)", mpgWQLastErr];
     } else {
         _pathLabel.text = [self relativePath];
     }
