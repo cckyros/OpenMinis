@@ -347,6 +347,14 @@ static id mpgSubDelegate(id self, SEL _cmd) {
 static void mpgSubSetMulti(id self, SEL _cmd, BOOL value) { /* swallow */ }
 static BOOL mpgSubMulti(id self, SEL _cmd) { return NO; }
 
+// The superclass chain (_UIRemoteViewController) runs remote-connection
+// logic from the view lifecycle. The substitute object never initialized
+// that machinery, so every lifecycle hook is no-opped — otherwise the
+// presentation fails with a system "problem displaying the document" error.
+static void mpgSubNoop(id self, SEL _cmd) { }
+static void mpgSubNoopBool(id self, SEL _cmd, BOOL animated) { }
+static void mpgSubNoopVC(id self, SEL _cmd, id parent) { }
+
 // Defined further down; builds the sandbox browser as the VC's view.
 static void mpgSubLoadView(id self, SEL _cmd);
 
@@ -374,6 +382,13 @@ static Class mpgBrowserPickerClass(void) {
         class_addMethod(sub, @selector(setAllowsMultipleSelection:), (IMP)mpgSubSetMulti, "v@:B");
         class_addMethod(sub, @selector(allowsMultipleSelection), (IMP)mpgSubMulti, "B@:");
         class_addMethod(sub, @selector(loadView), (IMP)mpgSubLoadView, "v@:");
+        class_addMethod(sub, @selector(viewDidLoad), (IMP)mpgSubNoop, "v@:");
+        class_addMethod(sub, @selector(viewWillAppear:), (IMP)mpgSubNoopBool, "v@:B");
+        class_addMethod(sub, @selector(viewDidAppear:), (IMP)mpgSubNoopBool, "v@:B");
+        class_addMethod(sub, @selector(viewWillDisappear:), (IMP)mpgSubNoopBool, "v@:B");
+        class_addMethod(sub, @selector(viewDidDisappear:), (IMP)mpgSubNoopBool, "v@:B");
+        class_addMethod(sub, @selector(willMoveToParentViewController:), (IMP)mpgSubNoopVC, "v@:@");
+        class_addMethod(sub, @selector(didMoveToParentViewController:), (IMP)mpgSubNoopVC, "v@:@");
         objc_registerClassPair(sub);
         cls = sub;
     });
