@@ -264,6 +264,45 @@ static NSString *mpgContainerRoot(NSString *path) {
     return path;
 }
 
+static NSString *mpgGroupRootPath(void) {
+    if (!gOrigContainer || !mpgWQGroup) return nil;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    SEL sel = @selector(containerURLForSecurityApplicationGroupIdentifier:);
+    NSURL *u = ((NSURL *(*)(id, SEL, NSString *))gOrigContainer)(fm, sel, mpgWQGroup);
+    return u.path;
+}
+
+/// Sandbox extensions are per-process. Every path verified here is appended
+/// to a shared ledger in the group container so the OTHER injected
+/// processes (FileProvider etc.) can escalate the same targets at their own
+/// dylib-load time — browsing happens in the app, but file serving may not.
+static NSString *mpgLedgerFile(void) {
+    NSString *root = mpgGroupRootPath();
+    if (!root) return nil;
+    [[NSFileManager defaultManager] createDirectoryAtPath:
+        [root stringByAppendingPathComponent:@"Library"]
+                     withIntermediateDirectories:YES attributes:nil error:nil];
+    return [root stringByAppendingPathComponent:@"Library/mpg-extra-targets.txt"];
+}
+
+static void mpgLedgerRecord(NSString *path) {
+    NSString *f = mpgLedgerFile();
+    if (!f) return;
+    NSString *existing = [NSString stringWithContentsOfFile:f
+        encoding:NSUTF8StringEncoding error:nil] ?: @"";
+    if ([existing containsString:path]) return;
+    NSString *line = [path stringByAppendingString:@"\n"];
+    NSFileHandle *h = [NSFileHandle fileHandleForWritingAtPath:f];
+    if (h) {
+        [h seekToEndOfFile];
+        [h writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+        [h closeFile];
+    } else {
+        [line writeToFile:f atomically:YES
+               encoding:NSUTF8StringEncoding error:nil];
+    }
+}
+
 /// Request + consume a worse_query extension for ONE container path, then
 /// VERIFY by actually reading it — consume() returning positive proves
 /// nothing (the token may cover the symlink's unresolved target).
@@ -281,6 +320,7 @@ static void mpgEscalatePath(NSString *path) {
         [mpgConsumedPaths addObject:path];
         mpgWQSuccessCount++;
         mpgEscalatedFS = YES;
+        mpgLedgerRecord(path);
     }
 }
 
@@ -302,6 +342,13 @@ static void mpgTryEscalate(void) {
                              @"/var/containers/Shared/SystemGroup",
                              @"/var/containers/Data/System"];
         for (NSString *t in targets) mpgEscalatePath(t);
+        // Ledger replay: containers the app's browser verified earlier are
+        // re-escalated in THIS process (extensions never cross processes).
+        NSString *list = [NSString stringWithContentsOfFile:mpgLedgerFile()
+            encoding:NSUTF8StringEncoding error:nil];
+        for (NSString *line in [list componentsSeparatedByString:@"\n"]) {
+            if (line.length) mpgEscalatePath(line);
+        }
     });
 }
 
@@ -1381,5 +1428,9 @@ static void minisPortableGroupInstall(void) {
         // 3) Document-picker compatibility (no-op where UIKit/picker absent,
         //    e.g. inside appex processes).
         mpSwizzlePicker(NSClassFromString(@"UIDocumentPickerViewController"));
+
+        // 4) worse_query escalation in EVERY injected process — extensions
+        //    are per-process, so each binary needs its own tokens.
+        mpgTryEscalate();
     }
 }
