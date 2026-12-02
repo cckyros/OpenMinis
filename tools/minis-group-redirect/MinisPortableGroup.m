@@ -34,6 +34,13 @@
 #import <Security/Security.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
+// SecTask SPI — exported by Security.framework but absent from public headers.
+typedef const struct __SecTask *SecTaskRef;
+extern SecTaskRef SecTaskCreateFromSelf(CFAllocatorRef allocator);
+extern CFTypeRef SecTaskCopyValueForEntitlement(SecTaskRef task,
+                                              CFStringRef entitlement,
+                                              CFErrorRef *error);
+
 // MARK: - Constants
 
 static NSString *const kManagedGroupA = @"group.com.openminis.app";
