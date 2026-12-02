@@ -261,6 +261,73 @@ static void mpgTryEscalate(void) {
     });
 }
 
+/// Resolved path of the Files app's "On My iPhone" loose-items root
+/// (<AppGroup>/.../File Provider Storage) — nil until located.
+static NSString *mpgLocalStoragePath = nil;
+
+/// Loose folders the user creates at the root of "On My iPhone" live in the
+/// system app group group.com.apple.FileProvider.LocalStorage, under
+/// "File Provider Storage". Resolve it once: try a plain MCM path query for
+/// the foreign group (path disclosure, no exploit flags), then fall back to
+/// scanning AppGroup parents for the well-known child name.
+static void mpgFindLocalStorage(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *gid = @"group.com.apple.FileProvider.LocalStorage";
+        NSString *fpName = @"File Provider Storage";
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSURL *groupRoot = nil;
+
+        void *mgr = dlopen("/usr/lib/system/libsystem_containermanager.dylib",
+                           RTLD_NOW | RTLD_LOCAL);
+        if (mgr) {
+            mpCQCreate qcreate = (mpCQCreate)dlsym(mgr, "container_query_create");
+            mpCQSetClass qsetclass = (mpCQSetClass)dlsym(mgr, "container_query_set_class");
+            mpCQSetIds qsetids = (mpCQSetIds)dlsym(mgr, "container_query_set_group_identifiers");
+            mpCQSingleResult qresult = (mpCQSingleResult)dlsym(mgr, "container_query_get_single_result");
+            mpCQFree qfree = (mpCQFree)dlsym(mgr, "container_query_free");
+            if (qcreate && qsetclass && qsetids && qresult && qfree) {
+                void *query = qcreate();
+                if (query) {
+                    qsetclass(query, 7);
+                    xpc_object_t ident = xpc_string_create(gid.UTF8String);
+                    qsetids(query, ident);
+                    xpc_object_t result = (xpc_object_t)qresult(query);
+                    const char *p = result ? xpc_dictionary_get_string(result, "path") : NULL;
+                    if (!p && result) p = xpc_dictionary_get_string(result, "Path");
+                    if (p) groupRoot = [NSURL fileURLWithPath:@(p) isDirectory:YES];
+                    qfree(query);
+                }
+            }
+            dlclose(mgr);
+        }
+
+        if (!groupRoot) {
+            NSString *parent = @"/var/mobile/Containers/Shared/AppGroup";
+            for (NSString *child in [fm contentsOfDirectoryAtPath:parent error:nil] ?: @[]) {
+                NSString *cand = [[parent stringByAppendingPathComponent:child]
+                                  stringByAppendingPathComponent:fpName];
+                BOOL dir = NO;
+                if ([fm fileExistsAtPath:cand isDirectory:&dir] && dir) {
+                    groupRoot = [NSURL fileURLWithPath:
+                        [parent stringByAppendingPathComponent:child] isDirectory:YES];
+                    break;
+                }
+            }
+        }
+
+        if (groupRoot) {
+            NSURL *fp = [groupRoot URLByAppendingPathComponent:fpName isDirectory:YES];
+            BOOL dir = NO;
+            if ([fm fileExistsAtPath:fp.path isDirectory:&dir] && dir) {
+                mpgLocalStoragePath = fp.path;
+            } else {
+                mpgLocalStoragePath = groupRoot.path;
+            }
+        }
+    });
+}
+
 // MARK: - Local fallback roots
 
 /// <Documents>/AppGroup — legacy location used by earlier portable builds.
@@ -687,6 +754,7 @@ static NSString * const kMPGAppsView = @"/.mpg-apps-view";
 - (UIView *)buildView {
     if (!_root) return nil;
     mpgTryEscalate();
+    mpgFindLocalStorage();
     _escalated = mpgEscalatedFS;
 
     UIView *root = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 100, 100)];
@@ -845,7 +913,13 @@ static NSString * const kMPGAppsView = @"/.mpg-apps-view";
 - (NSString *)relativePath {
     NSString *root = _root.path;
     NSString *cur = _current.path;
-    if ([cur isEqualToString:kMPGAppsView]) return @"我的 iPhone";
+    if ([cur isEqualToString:kMPGAppsView]) return @"所有 App";
+    if (mpgLocalStoragePath && [cur hasPrefix:mpgLocalStoragePath]) {
+        if ([cur isEqualToString:mpgLocalStoragePath]) return @"我的 iPhone 根目录";
+        NSString *rel = [[cur substringFromIndex:mpgLocalStoragePath.length + 1]
+            stringByReplacingOccurrencesOfString:@"/" withString:@" › "];
+        return [NSString stringWithFormat:@"我的 iPhone 根目录 › %@", rel];
+    }
     for (NSString *p in _appNameMap) {
         if ([cur isEqualToString:p]) return _appNameMap[p];
         NSString *prefix = [p stringByAppendingString:@"/"];
@@ -871,7 +945,7 @@ static NSString * const kMPGAppsView = @"/.mpg-apps-view";
     if ([_current.path isEqualToString:kMPGAppsView]) {
         _entries = [self mpgInstalledAppContainers];
         _backButton.hidden = NO;
-        _titleLabel.text = @"我的 iPhone";
+        _titleLabel.text = @"所有 App";
         _pathLabel.text = [NSString stringWithFormat:@"%lu 个 App", (unsigned long)_entries.count];
         [_selectButton setTitle:@"请进入一个 App 文件夹" forState:UIControlStateNormal];
         _selectButton.enabled = NO;
@@ -920,6 +994,9 @@ static NSString * const kMPGAppsView = @"/.mpg-apps-view";
         [all insertObject:[NSURL fileURLWithPath:@"/"] atIndex:0];
         [all insertObject:[NSURL fileURLWithPath:@"/var/mobile/Library/Mobile Documents/com~apple~CloudDocs" isDirectory:YES] atIndex:0];
         [all insertObject:[NSURL fileURLWithPath:kMPGAppsView] atIndex:0];
+        if (mpgLocalStoragePath) {
+            [all insertObject:[NSURL fileURLWithPath:mpgLocalStoragePath isDirectory:YES] atIndex:0];
+        }
     }
     _entries = all;
 
@@ -958,7 +1035,8 @@ static NSString * const kMPGAppsView = @"/.mpg-apps-view";
 
 - (void)goBack {
     if ([_current.path isEqualToString:_root.path]) return;
-    if ([_current.path isEqualToString:kMPGAppsView]) {
+    if ([_current.path isEqualToString:kMPGAppsView] ||
+        (mpgLocalStoragePath && [_current.path isEqualToString:mpgLocalStoragePath])) {
         _current = _root;
         [self reload];
         return;
@@ -1096,19 +1174,23 @@ static NSString * const kMPGAppsView = @"/.mpg-apps-view";
     BOOL fsRoot = [url.path isEqualToString:@"/"];
     BOOL iCloud = [url.path containsString:@"Mobile Documents"];
     BOOL appData = [url.path hasSuffix:@"Data/Application"];
-    cell.textLabel.text = sentinel ? @"我的 iPhone"
+    BOOL localStore = mpgLocalStoragePath && [url.path isEqualToString:mpgLocalStoragePath];
+    cell.textLabel.text = sentinel ? @"所有 App"
+                        : localStore ? @"我的 iPhone 根目录"
                         : fsRoot ? @"整个文件系统"
                         : iCloud ? @"iCloud Drive"
                         : appData ? @"原始 App 容器"
                         : name;
 
-    if (sentinel || fsRoot || iCloud || appData) {
+    if (sentinel || fsRoot || iCloud || appData || localStore) {
         cell.imageView.image = [UIImage systemImageNamed:
-            sentinel ? @"iphone" :
+            sentinel ? @"app.fill" :
+            localStore ? @"iphone" :
             fsRoot ? @"externaldrive.fill" : iCloud ? @"icloud.fill" : @"square.grid.2x2.fill"];
         cell.imageView.tintColor = [UIColor systemGreenColor];
         cell.textLabel.textColor = [UIColor labelColor];
         cell.detailTextLabel.text = sentinel ? @"各 App 的文档与数据（按名称）"
+                                  : localStore ? @"Files 首页的自建文件和文件夹"
                                   : fsRoot ? @"浏览并挂载任意文件夹"
                                   : iCloud ? @"iCloud 云盘本地文件"
                                   : @"按容器 UUID 浏览";
