@@ -641,11 +641,16 @@ static id mpPickerLegacyHook(id self, SEL _cmd, NSArray *types, NSInteger mode) 
 - (UIView *)buildView;
 @end
 
+// Sentinel URL for the synthetic "On My iPhone" aggregate view — never a
+// real path; reload/didSelect/cellForRow special-case it.
+static NSString * const kMPGAppsView = @"/.mpg-apps-view";
+
 @implementation MPGFolderBrowser {
     __weak UIViewController *_host;
     NSURL *_root;
     NSURL *_current;
     NSArray<NSURL *> *_entries;   // folders first, then files — both sorted
+    NSDictionary *_appNameMap;    // container path -> app display name
     UITableView *_table;
     UILabel *_titleLabel;
     UILabel *_pathLabel;
@@ -809,9 +814,47 @@ static id mpPickerLegacyHook(id self, SEL _cmd, NSArray *types, NSInteger mode) 
     return root;
 }
 
+// Aggregate view data source: LSApplicationWorkspace hands us every app's
+// dataContainerURL + localized name directly — no parent-dir listing needed.
+- (NSArray<NSURL *> *)mpgInstalledAppContainers {
+    NSMutableArray *urls = [NSMutableArray array];
+    NSMutableDictionary *names = [NSMutableDictionary dictionary];
+    Class wsCls = NSClassFromString(@"LSApplicationWorkspace");
+    id ws = wsCls ? ((id (*)(id, SEL))objc_msgSend)(
+        wsCls, NSSelectorFromString(@"defaultWorkspace")) : nil;
+    NSArray *apps = ws ? ((id (*)(id, SEL))objc_msgSend)(
+        ws, NSSelectorFromString(@"allApplications")) : nil;
+    for (id proxy in apps ?: @[]) {
+        NSURL *u = [proxy valueForKey:@"dataContainerURL"];
+        if (![u isKindOfClass:[NSURL class]] || !u.path.length) continue;
+        if (names[u.path]) continue;
+        NSString *name = [proxy valueForKey:@"localizedName"];
+        NSString *bid = [proxy valueForKey:@"bundleIdentifier"];
+        if (![name isKindOfClass:[NSString class]] || !name.length)
+            name = ([bid isKindOfClass:[NSString class]] && bid.length)
+                   ? bid : u.lastPathComponent;
+        [urls addObject:u];
+        names[u.path] = name;
+    }
+    _appNameMap = names;
+    return [urls sortedArrayUsingComparator:^NSComparisonResult(NSURL *a, NSURL *b) {
+        return [names[a.path] localizedStandardCompare:names[b.path]];
+    }];
+}
+
 - (NSString *)relativePath {
     NSString *root = _root.path;
     NSString *cur = _current.path;
+    if ([cur isEqualToString:kMPGAppsView]) return @"我的 iPhone";
+    for (NSString *p in _appNameMap) {
+        if ([cur isEqualToString:p]) return _appNameMap[p];
+        NSString *prefix = [p stringByAppendingString:@"/"];
+        if ([cur hasPrefix:prefix]) {
+            NSString *rel = [[cur substringFromIndex:prefix.length]
+                stringByReplacingOccurrencesOfString:@"/" withString:@" › "];
+            return [NSString stringWithFormat:@"%@ › %@", _appNameMap[p], rel];
+        }
+    }
     if ([cur isEqualToString:root]) return @"我的 iPhone › Minis";
     NSString *prefix = [root stringByAppendingString:@"/"];
     if ([cur hasPrefix:prefix]) {
@@ -824,6 +867,29 @@ static id mpPickerLegacyHook(id self, SEL _cmd, NSArray *types, NSInteger mode) 
 }
 
 - (void)reload {
+    // Synthetic aggregate view — no filesystem enumeration at all.
+    if ([_current.path isEqualToString:kMPGAppsView]) {
+        _entries = [self mpgInstalledAppContainers];
+        _backButton.hidden = NO;
+        _titleLabel.text = @"我的 iPhone";
+        _pathLabel.text = [NSString stringWithFormat:@"%lu 个 App", (unsigned long)_entries.count];
+        [_selectButton setTitle:@"请进入一个 App 文件夹" forState:UIControlStateNormal];
+        _selectButton.enabled = NO;
+        if (_entries.count == 0) {
+            UILabel *empty = [[UILabel alloc] init];
+            empty.text = @"未获取到 App 列表\n（LaunchServices 未返回数据）";
+            empty.numberOfLines = 0;
+            empty.textAlignment = NSTextAlignmentCenter;
+            empty.textColor = [UIColor secondaryLabelColor];
+            empty.font = [UIFont systemFontOfSize:14];
+            _table.backgroundView = empty;
+        } else {
+            _table.backgroundView = nil;
+        }
+        [_table reloadData];
+        [_table.refreshControl endRefreshing];
+        return;
+    }
     NSFileManager *fm = [NSFileManager defaultManager];
     NSArray *keys = @[NSURLIsDirectoryKey, NSURLNameKey, NSURLFileSizeKey];
     NSArray *items = [fm contentsOfDirectoryAtURL:_current
@@ -848,10 +914,12 @@ static id mpPickerLegacyHook(id self, SEL _cmd, NSArray *types, NSInteger mode) 
     BOOL atRoot = [_current.path isEqualToString:_root.path];
     if (atRoot && _escalated) {
         // Gateway rows — direct jumps to known fixed paths, bypassing the
-        // parent dirs the kernel refuses to list.
+        // parent dirs the kernel refuses to list. Insertion order is
+        // reversed: each row lands at index 0.
         [all insertObject:[NSURL fileURLWithPath:@"/var/mobile/Containers/Data/Application" isDirectory:YES] atIndex:0];
-        [all insertObject:[NSURL fileURLWithPath:@"/var/mobile/Library/Mobile Documents/com~apple~CloudDocs" isDirectory:YES] atIndex:0];
         [all insertObject:[NSURL fileURLWithPath:@"/"] atIndex:0];
+        [all insertObject:[NSURL fileURLWithPath:@"/var/mobile/Library/Mobile Documents/com~apple~CloudDocs" isDirectory:YES] atIndex:0];
+        [all insertObject:[NSURL fileURLWithPath:kMPGAppsView] atIndex:0];
     }
     _entries = all;
 
@@ -868,6 +936,7 @@ static id mpPickerLegacyHook(id self, SEL _cmd, NSArray *types, NSInteger mode) 
     }
     [_selectButton setTitle:[NSString stringWithFormat:@"选择「%@」", name]
                    forState:UIControlStateNormal];
+    _selectButton.enabled = YES;
 
     if (_entries.count == 0) {
         // Plain full-frame label: UITableView.backgroundView fills the table
@@ -889,10 +958,21 @@ static id mpPickerLegacyHook(id self, SEL _cmd, NSArray *types, NSInteger mode) 
 
 - (void)goBack {
     if ([_current.path isEqualToString:_root.path]) return;
+    if ([_current.path isEqualToString:kMPGAppsView]) {
+        _current = _root;
+        [self reload];
+        return;
+    }
     NSURL *up = [_current URLByDeletingLastPathComponent];
     // "/" has no parent — going back from the filesystem ceiling lands home.
     if ([up.path isEqualToString:_current.path]) up = _root;
-    if (!_escalated && ![up.path hasPrefix:_root.path]) up = _root;
+    // The container parent can't be listed — bounce to the aggregate view.
+    if ([up.path isEqualToString:@"/var/mobile/Containers/Data/Application"] ||
+        [up.path isEqualToString:@"/private/var/mobile/Containers/Data/Application"]) {
+        up = [NSURL fileURLWithPath:kMPGAppsView];
+    }
+    if (!_escalated && ![up.path hasPrefix:_root.path] &&
+        ![up.path isEqualToString:kMPGAppsView]) up = _root;
     _current = up;
     [self reload];
 }
@@ -1010,29 +1090,34 @@ static id mpPickerLegacyHook(id self, SEL _cmd, NSArray *types, NSInteger mode) 
         cell.detailTextLabel.font = [UIFont systemFontOfSize:12];
     }
     NSURL *url = _entries[(NSUInteger)indexPath.row];
-    BOOL isDir = [self mpgIsDir:url];
-    NSString *name = url.lastPathComponent;
+    BOOL sentinel = [url.path isEqualToString:kMPGAppsView];
+    BOOL isDir = sentinel || [self mpgIsDir:url];
+    NSString *name = _appNameMap[url.path] ?: url.lastPathComponent;
     BOOL fsRoot = [url.path isEqualToString:@"/"];
     BOOL iCloud = [url.path containsString:@"Mobile Documents"];
     BOOL appData = [url.path hasSuffix:@"Data/Application"];
-    cell.textLabel.text = fsRoot ? @"整个文件系统"
+    cell.textLabel.text = sentinel ? @"我的 iPhone"
+                        : fsRoot ? @"整个文件系统"
                         : iCloud ? @"iCloud Drive"
-                        : appData ? @"所有 App 数据"
+                        : appData ? @"原始 App 容器"
                         : name;
 
-    if (fsRoot || iCloud || appData) {
+    if (sentinel || fsRoot || iCloud || appData) {
         cell.imageView.image = [UIImage systemImageNamed:
+            sentinel ? @"iphone" :
             fsRoot ? @"externaldrive.fill" : iCloud ? @"icloud.fill" : @"square.grid.2x2.fill"];
         cell.imageView.tintColor = [UIColor systemGreenColor];
         cell.textLabel.textColor = [UIColor labelColor];
-        cell.detailTextLabel.text = fsRoot ? @"浏览并挂载任意文件夹"
+        cell.detailTextLabel.text = sentinel ? @"各 App 的文档与数据（按名称）"
+                                  : fsRoot ? @"浏览并挂载任意文件夹"
                                   : iCloud ? @"iCloud 云盘本地文件"
-                                  : @"各 App 的文档目录";
+                                  : @"按容器 UUID 浏览";
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
     } else if (isDir) {
-        cell.imageView.image = [UIImage systemImageNamed:@"folder.fill"];
-        cell.imageView.tintColor = [UIColor systemBlueColor];
+        BOOL isApp = (_appNameMap[url.path] != nil);
+        cell.imageView.image = [UIImage systemImageNamed:isApp ? @"app.fill" : @"folder.fill"];
+        cell.imageView.tintColor = isApp ? [UIColor systemIndigoColor] : [UIColor systemBlueColor];
         cell.textLabel.textColor = [UIColor labelColor];
         NSInteger count = [[[NSFileManager defaultManager]
             contentsOfDirectoryAtURL:url includingPropertiesForKeys:nil
@@ -1059,7 +1144,7 @@ static id mpPickerLegacyHook(id self, SEL _cmd, NSArray *types, NSInteger mode) 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     NSURL *url = _entries[(NSUInteger)indexPath.row];
-    if (![self mpgIsDir:url]) return;
+    if (![url.path isEqualToString:kMPGAppsView] && ![self mpgIsDir:url]) return;
     _current = url;
     [self reload];
 }
