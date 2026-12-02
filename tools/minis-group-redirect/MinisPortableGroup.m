@@ -411,7 +411,7 @@ static id mpPickerLegacyHook(id self, SEL _cmd, NSArray *types, NSInteger mode) 
 - (UIView *)buildView {
     if (!_root) return nil;
 
-    UIView *root = [[UIView alloc] initWithFrame:CGRectZero];
+    UIView *root = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 100, 100)];
     root.backgroundColor = [UIColor systemBackgroundColor];
 
     // Top bar: back button + current folder title + cancel button.
