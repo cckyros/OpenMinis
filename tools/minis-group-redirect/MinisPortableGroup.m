@@ -67,6 +67,11 @@ static IMP gOrigPickerLegacy = NULL;  // initWithDocumentTypes:inMode:
 static char kMPGBrowserKey;           // assoc: browser object on the VC
 static char kMPGSubDelegateKey;       // assoc: delegate on the substitute VC
 
+// One-shot pass-through flag: the browser's own "import from system" button
+// must create a REAL system picker without re-triggering the substitution.
+// Set right before alloc+init, consumed by the next hook invocation.
+static BOOL mpgBypassPickerHook = NO;
+
 // MARK: - Small helpers
 
 static inline id mpSend(id obj, SEL sel) {
@@ -416,6 +421,10 @@ static void mpgConsumeUnneeded(id obj) {
 // MARK: - Swizzled picker initializers
 
 static id mpPickerCopyHook(id self, SEL _cmd, NSArray *types, BOOL asCopy) {
+    if (mpgBypassPickerHook) {
+        mpgBypassPickerHook = NO;
+        return ((id (*)(id, SEL, id, BOOL))gOrigPickerCopy)(self, _cmd, types, asCopy);
+    }
     if (![types isKindOfClass:[NSArray class]] || types.count == 0) {
         return ((id (*)(id, SEL, id, BOOL))gOrigPickerCopy)(self, _cmd, types, asCopy);
     }
@@ -453,6 +462,10 @@ static id mpPickerCopyHook(id self, SEL _cmd, NSArray *types, BOOL asCopy) {
 }
 
 static id mpPickerTypesHook(id self, SEL _cmd, NSArray *types) {
+    if (mpgBypassPickerHook) {
+        mpgBypassPickerHook = NO;
+        return ((id (*)(id, SEL, id))gOrigPickerTypes)(self, _cmd, types);
+    }
     if ([types isKindOfClass:[NSArray class]] && types.count && gOrigPickerCopy) {
         BOOL backup = mpListHasBackup(types);
         BOOL attach = mpIsAttachmentList(types);
@@ -504,7 +517,7 @@ static id mpPickerLegacyHook(id self, SEL _cmd, NSArray *types, NSInteger mode) 
 // UIFileSharingEnabled is set. Sandbox-local URLs need no security scope,
 // so the app's bookmark / activate / bind-mount pipeline works unmodified.
 
-@interface MPGFolderBrowser : NSObject <UITableViewDataSource, UITableViewDelegate>
+@interface MPGFolderBrowser : NSObject <UITableViewDataSource, UITableViewDelegate, UIDocumentPickerDelegate>
 - (instancetype)initWithHostVC:(UIViewController *)vc;
 - (UIView *)buildView;
 @end
@@ -513,9 +526,10 @@ static id mpPickerLegacyHook(id self, SEL _cmd, NSArray *types, NSInteger mode) 
     __weak UIViewController *_host;
     NSURL *_root;
     NSURL *_current;
-    NSArray<NSURL *> *_entries;
+    NSArray<NSURL *> *_entries;   // folders first, then files — both sorted
     UITableView *_table;
     UILabel *_titleLabel;
+    UILabel *_pathLabel;
     UIButton *_backButton;
     UIButton *_selectButton;
 }
@@ -532,124 +546,200 @@ static id mpPickerLegacyHook(id self, SEL _cmd, NSArray *types, NSInteger mode) 
     return self;
 }
 
+- (UIButton *)makePill:(NSString *)title symbol:(NSString *)symbol action:(SEL)action {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    b.translatesAutoresizingMaskIntoConstraints = NO;
+    UIButtonConfiguration *cfg = [UIButtonConfiguration tintedButtonConfiguration];
+    cfg.title = title;
+    cfg.image = [UIImage systemImageNamed:symbol];
+    cfg.imagePadding = 6;
+    cfg.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+    b.configuration = cfg;
+    [b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    return b;
+}
+
 - (UIView *)buildView {
     if (!_root) return nil;
 
     UIView *root = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 100, 100)];
-    root.backgroundColor = [UIColor systemBackgroundColor];
+    root.backgroundColor = [UIColor systemGroupedBackgroundColor];
 
-    // Top bar: back button + current folder title + cancel button.
-    UIView *topBar = [[UIView alloc] init];
-    topBar.translatesAutoresizingMaskIntoConstraints = NO;
+    // ---- navigation bar ----
+    UIView *navBar = [[UIView alloc] init];
+    navBar.translatesAutoresizingMaskIntoConstraints = NO;
+    navBar.backgroundColor = [UIColor systemBackgroundColor];
+
+    UIView *hairline = [[UIView alloc] init];
+    hairline.translatesAutoresizingMaskIntoConstraints = NO;
+    hairline.backgroundColor = [UIColor separatorColor];
+    [navBar addSubview:hairline];
 
     _backButton = [UIButton buttonWithType:UIButtonTypeSystem];
     _backButton.translatesAutoresizingMaskIntoConstraints = NO;
-    [_backButton setTitle:@"‹ 返回" forState:UIControlStateNormal];
-    _backButton.titleLabel.font = [UIFont systemFontOfSize:17];
+    [_backButton setImage:[UIImage systemImageNamed:@"chevron.left"] forState:UIControlStateNormal];
+    _backButton.contentEdgeInsets = UIEdgeInsetsMake(8, 8, 8, 8);
     [_backButton addTarget:self action:@selector(goBack) forControlEvents:UIControlEventTouchUpInside];
-    [topBar addSubview:_backButton];
-
-    _titleLabel = [[UILabel alloc] init];
-    _titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    _titleLabel.font = [UIFont boldSystemFontOfSize:17];
-    _titleLabel.textAlignment = NSTextAlignmentCenter;
-    _titleLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
-    [topBar addSubview:_titleLabel];
+    [navBar addSubview:_backButton];
 
     UIButton *cancelButton = [UIButton buttonWithType:UIButtonTypeSystem];
     cancelButton.translatesAutoresizingMaskIntoConstraints = NO;
     [cancelButton setTitle:@"取消" forState:UIControlStateNormal];
-    cancelButton.titleLabel.font = [UIFont systemFontOfSize:17];
+    cancelButton.titleLabel.font = [UIFont systemFontOfSize:16];
     [cancelButton addTarget:self action:@selector(cancel) forControlEvents:UIControlEventTouchUpInside];
-    [topBar addSubview:cancelButton];
+    [navBar addSubview:cancelButton];
 
-    // Bottom select button.
-    _selectButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    _selectButton.translatesAutoresizingMaskIntoConstraints = NO;
-    _selectButton.titleLabel.font = [UIFont boldSystemFontOfSize:17];
-    _selectButton.backgroundColor = [UIColor systemBlueColor];
-    [_selectButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    _selectButton.layer.cornerRadius = 10;
-    _selectButton.clipsToBounds = YES;
-    [_selectButton addTarget:self action:@selector(confirm) forControlEvents:UIControlEventTouchUpInside];
+    _titleLabel = [[UILabel alloc] init];
+    _titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
+    _titleLabel.textAlignment = NSTextAlignmentCenter;
+    _titleLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
 
-    // Folder list.
-    _table = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
+    _pathLabel = [[UILabel alloc] init];
+    _pathLabel.font = [UIFont systemFontOfSize:11];
+    _pathLabel.textColor = [UIColor secondaryLabelColor];
+    _pathLabel.textAlignment = NSTextAlignmentCenter;
+    _pathLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
+
+    UIStackView *titleStack = [[UIStackView alloc] initWithArrangedSubviews:@[_titleLabel, _pathLabel]];
+    titleStack.axis = UILayoutConstraintAxisVertical;
+    titleStack.alignment = UIStackViewAlignmentCenter;
+    titleStack.spacing = 1;
+    titleStack.translatesAutoresizingMaskIntoConstraints = NO;
+    [navBar addSubview:titleStack];
+
+    // ---- toolbar: new folder + import ----
+    UIButton *newFolderBtn = [self makePill:@"新建文件夹" symbol:@"folder.badge.plus" action:@selector(newFolder)];
+    UIButton *importBtn = [self makePill:@"从系统导入" symbol:@"square.and.arrow.down" action:@selector(importFromSystem)];
+
+    UIStackView *toolbar = [[UIStackView alloc] initWithArrangedSubviews:@[newFolderBtn, importBtn]];
+    toolbar.axis = UILayoutConstraintAxisHorizontal;
+    toolbar.distribution = UIStackViewDistributionFillEqually;
+    toolbar.spacing = 10;
+    toolbar.translatesAutoresizingMaskIntoConstraints = NO;
+
+    // ---- file list ----
+    _table = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStyleInsetGrouped];
     _table.translatesAutoresizingMaskIntoConstraints = NO;
+    _table.backgroundColor = [UIColor clearColor];
     _table.dataSource = self;
     _table.delegate = self;
+    _table.rowHeight = 52;
     UIRefreshControl *rc = [[UIRefreshControl alloc] init];
     [rc addTarget:self action:@selector(reload) forControlEvents:UIControlEventValueChanged];
     _table.refreshControl = rc;
 
-    [root addSubview:topBar];
+    // ---- bottom select button ----
+    _selectButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    _selectButton.translatesAutoresizingMaskIntoConstraints = NO;
+    _selectButton.titleLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
+    _selectButton.backgroundColor = [UIColor systemBlueColor];
+    [_selectButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    _selectButton.layer.cornerRadius = 14;
+    _selectButton.clipsToBounds = YES;
+    [_selectButton addTarget:self action:@selector(confirm) forControlEvents:UIControlEventTouchUpInside];
+
+    [root addSubview:navBar];
+    [root addSubview:toolbar];
     [root addSubview:_table];
     [root addSubview:_selectButton];
 
     UILayoutGuide *safe = root.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
-        [topBar.topAnchor constraintEqualToAnchor:safe.topAnchor],
-        [topBar.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],
-        [topBar.trailingAnchor constraintEqualToAnchor:root.trailingAnchor],
-        [topBar.heightAnchor constraintEqualToConstant:48],
+        [navBar.topAnchor constraintEqualToAnchor:safe.topAnchor],
+        [navBar.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],
+        [navBar.trailingAnchor constraintEqualToAnchor:root.trailingAnchor],
+        [navBar.heightAnchor constraintEqualToConstant:56],
 
-        [_backButton.leadingAnchor constraintEqualToAnchor:topBar.leadingAnchor constant:12],
-        [_backButton.centerYAnchor constraintEqualToAnchor:topBar.centerYAnchor],
+        [hairline.leadingAnchor constraintEqualToAnchor:navBar.leadingAnchor],
+        [hairline.trailingAnchor constraintEqualToAnchor:navBar.trailingAnchor],
+        [hairline.bottomAnchor constraintEqualToAnchor:navBar.bottomAnchor],
+        [hairline.heightAnchor constraintEqualToConstant:0.5],
 
-        [cancelButton.trailingAnchor constraintEqualToAnchor:topBar.trailingAnchor constant:-12],
-        [cancelButton.centerYAnchor constraintEqualToAnchor:topBar.centerYAnchor],
+        [_backButton.leadingAnchor constraintEqualToAnchor:navBar.leadingAnchor constant:10],
+        [_backButton.centerYAnchor constraintEqualToAnchor:navBar.centerYAnchor],
+        [_backButton.widthAnchor constraintEqualToConstant:36],
 
-        [_titleLabel.leadingAnchor constraintEqualToAnchor:_backButton.trailingAnchor constant:8],
-        [_titleLabel.trailingAnchor constraintEqualToAnchor:cancelButton.leadingAnchor constant:-8],
-        [_titleLabel.centerYAnchor constraintEqualToAnchor:topBar.centerYAnchor],
+        [cancelButton.trailingAnchor constraintEqualToAnchor:navBar.trailingAnchor constant:-14],
+        [cancelButton.centerYAnchor constraintEqualToAnchor:navBar.centerYAnchor],
+
+        [titleStack.centerXAnchor constraintEqualToAnchor:navBar.centerXAnchor],
+        [titleStack.centerYAnchor constraintEqualToAnchor:navBar.centerYAnchor],
+        [titleStack.leadingAnchor constraintGreaterThanOrEqualToAnchor:_backButton.trailingAnchor constant:8],
+        [titleStack.trailingAnchor constraintLessThanOrEqualToAnchor:cancelButton.leadingAnchor constant:-8],
+
+        [toolbar.topAnchor constraintEqualToAnchor:navBar.bottomAnchor constant:10],
+        [toolbar.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:16],
+        [toolbar.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-16],
+        [toolbar.heightAnchor constraintEqualToConstant:36],
 
         [_selectButton.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:16],
         [_selectButton.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-16],
-        [_selectButton.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-8],
+        [_selectButton.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-10],
         [_selectButton.heightAnchor constraintEqualToConstant:50],
 
-        [_table.topAnchor constraintEqualToAnchor:topBar.bottomAnchor],
+        [_table.topAnchor constraintEqualToAnchor:toolbar.bottomAnchor constant:6],
         [_table.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],
         [_table.trailingAnchor constraintEqualToAnchor:root.trailingAnchor],
-        [_table.bottomAnchor constraintEqualToAnchor:_selectButton.topAnchor constant:-8],
+        [_table.bottomAnchor constraintEqualToAnchor:_selectButton.topAnchor constant:-10],
     ]];
 
     [self reload];
     return root;
 }
 
+- (NSString *)relativePath {
+    NSString *root = _root.path;
+    NSString *cur = _current.path;
+    if ([cur isEqualToString:root]) return @"我的 iPhone › Minis";
+    NSString *prefix = [root stringByAppendingString:@"/"];
+    if ([cur hasPrefix:prefix]) {
+        NSString *rel = [cur substringFromIndex:prefix.length];
+        rel = [rel stringByReplacingOccurrencesOfString:@"/" withString:@" › "];
+        return [NSString stringWithFormat:@"Minis › %@", rel];
+    }
+    return @"";
+}
+
 - (void)reload {
     NSFileManager *fm = [NSFileManager defaultManager];
-    NSArray *keys = @[NSURLIsDirectoryKey, NSURLNameKey];
+    NSArray *keys = @[NSURLIsDirectoryKey, NSURLNameKey, NSURLFileSizeKey];
     NSArray *items = [fm contentsOfDirectoryAtURL:_current
                        includingPropertiesForKeys:keys
                                           options:NSDirectoryEnumerationSkipsHiddenFiles
                                             error:nil];
     NSMutableArray *dirs = [NSMutableArray array];
+    NSMutableArray *files = [NSMutableArray array];
     for (NSURL *url in items) {
         NSNumber *isDir = nil;
         [url getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:nil];
-        if ([isDir boolValue]) [dirs addObject:url];
+        if ([isDir boolValue]) [dirs addObject:url]; else [files addObject:url];
     }
-    [dirs sortUsingComparator:^NSComparisonResult(NSURL *a, NSURL *b) {
+    NSComparator cmp = ^NSComparisonResult(NSURL *a, NSURL *b) {
         return [a.lastPathComponent localizedStandardCompare:b.lastPathComponent];
-    }];
-    _entries = dirs;
+    };
+    [dirs sortUsingComparator:cmp];
+    [files sortUsingComparator:cmp];
+    NSMutableArray *all = [dirs mutableCopy];
+    [all addObjectsFromArray:files];
+    _entries = all;
 
     BOOL atRoot = [_current.path isEqualToString:_root.path];
     _backButton.hidden = atRoot;
     NSString *name = atRoot ? @"Minis" : _current.lastPathComponent;
     _titleLabel.text = name;
+    _pathLabel.text = [self relativePath];
     [_selectButton setTitle:[NSString stringWithFormat:@"选择「%@」", name]
                    forState:UIControlStateNormal];
 
     if (_entries.count == 0) {
+        // Plain full-frame label: UITableView.backgroundView fills the table
+        // bounds, so centered text lands in the middle without autolayout.
         UILabel *empty = [[UILabel alloc] init];
-        empty.text = @"这里没有文件夹\n\n在文件 App 的「我的 iPhone › Minis」里\n新建或拖入文件夹后，下拉刷新";
+        empty.text = @"空文件夹\n\n点上方「从系统导入」拷入文件\n或在文件 App 里整理后下拉刷新";
         empty.numberOfLines = 0;
         empty.textAlignment = NSTextAlignmentCenter;
         empty.textColor = [UIColor secondaryLabelColor];
-        empty.font = [UIFont systemFontOfSize:15];
+        empty.font = [UIFont systemFontOfSize:14];
         _table.backgroundView = empty;
     } else {
         _table.backgroundView = nil;
@@ -669,6 +759,77 @@ static id mpPickerLegacyHook(id self, SEL _cmd, NSArray *types, NSInteger mode) 
 
 - (void)cancel {
     [_host dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (void)newFolder {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"新建文件夹"
+                                                                   message:nil
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"文件夹名称";
+        tf.clearButtonMode = UITextFieldViewModeWhileEditing;
+    }];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"创建" style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) {
+        MPGFolderBrowser *s = weakSelf;
+        if (!s) return;
+        NSString *name = alert.textFields.firstObject.text;
+        name = [name stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (name.length == 0 || [name containsString:@"/"]) return;
+        NSURL *dst = [s->_current URLByAppendingPathComponent:name];
+        [[NSFileManager defaultManager] createDirectoryAtURL:dst
+                                 withIntermediateDirectories:NO
+                                                  attributes:nil
+                                                       error:nil];
+        [s reload];
+    }]];
+    [_host presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)importFromSystem {
+    UTType *item = [UTType typeWithIdentifier:@"public.item"];
+    UTType *folder = [UTType typeWithIdentifier:@"public.folder"];
+    if (!item || !folder) return;
+    // Copy-mode picker works on resigned builds (no security scope needed —
+    // fileproviderd copies the items into our inbox). The bypass flag keeps
+    // our own substitution hook out of the way; the two-type list would not
+    // match the exactly-[folder] mount detection anyway.
+    mpgBypassPickerHook = YES;
+    UIDocumentPickerViewController *picker =
+        [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[item, folder]
+                                                                    asCopy:YES];
+    mpgBypassPickerHook = NO;
+    if (!picker) return;
+    picker.allowsMultipleSelection = YES;
+    picker.delegate = self;
+    [_host presentViewController:picker animated:YES completion:nil];
+}
+
+- (void)documentPicker:(UIDocumentPickerViewController *)controller
+    didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSURL *src in urls) {
+        NSString *name = src.lastPathComponent;
+        if (name.length == 0) continue;
+        NSURL *dst = [_current URLByAppendingPathComponent:name];
+        NSInteger n = 2;
+        while ([fm fileExistsAtPath:dst.path]) {
+            NSString *base = [name stringByDeletingPathExtension];
+            NSString *ext = [name pathExtension];
+            NSString *renamed = ext.length
+                ? [NSString stringWithFormat:@"%@ (%ld).%@", base, (long)n, ext]
+                : [NSString stringWithFormat:@"%@ (%ld)", base, (long)n];
+            dst = [_current URLByAppendingPathComponent:renamed];
+            n++;
+        }
+        NSError *err = nil;
+        if (![fm moveItemAtURL:src toURL:dst error:&err]) {
+            [fm copyItemAtURL:src toURL:dst error:nil];
+        }
+    }
+    [self reload];
 }
 
 - (void)confirm {
@@ -698,6 +859,12 @@ static id mpPickerLegacyHook(id self, SEL _cmd, NSArray *types, NSInteger mode) 
 
 // MARK: UITableViewDataSource / Delegate
 
+- (BOOL)mpgIsDir:(NSURL *)url {
+    NSNumber *isDir = nil;
+    [url getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:nil];
+    return [isDir boolValue];
+}
+
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     return (NSInteger)_entries.count;
 }
@@ -707,18 +874,46 @@ static id mpPickerLegacyHook(id self, SEL _cmd, NSArray *types, NSInteger mode) 
     static NSString *cellID = @"MPGFolderCell";
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:cellID];
     if (!cell) {
-        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
                                       reuseIdentifier:cellID];
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        cell.imageView.image = [UIImage systemImageNamed:@"folder.fill"];
+        cell.detailTextLabel.font = [UIFont systemFontOfSize:12];
     }
-    cell.textLabel.text = _entries[(NSUInteger)indexPath.row].lastPathComponent;
+    NSURL *url = _entries[(NSUInteger)indexPath.row];
+    BOOL isDir = [self mpgIsDir:url];
+    NSString *name = url.lastPathComponent;
+    cell.textLabel.text = name;
+
+    if (isDir) {
+        cell.imageView.image = [UIImage systemImageNamed:@"folder.fill"];
+        cell.imageView.tintColor = [UIColor systemBlueColor];
+        cell.textLabel.textColor = [UIColor labelColor];
+        NSInteger count = [[[NSFileManager defaultManager]
+            contentsOfDirectoryAtURL:url includingPropertiesForKeys:nil
+                             options:NSDirectoryEnumerationSkipsHiddenFiles
+                               error:nil] count];
+        cell.detailTextLabel.text = count ? [NSString stringWithFormat:@"%ld 项", (long)count] : @"空";
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+    } else {
+        cell.imageView.image = [UIImage systemImageNamed:@"doc"];
+        cell.imageView.tintColor = [UIColor secondaryLabelColor];
+        cell.textLabel.textColor = [UIColor secondaryLabelColor];
+        NSNumber *size = nil;
+        [url getResourceValue:&size forKey:NSURLFileSizeKey error:nil];
+        cell.detailTextLabel.text =
+            [NSByteCountFormatter stringFromByteCount:[size longLongValue]
+                                           countStyle:NSByteCountFormatterCountStyleFile];
+        cell.accessoryType = UITableViewCellAccessoryNone;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    }
     return cell;
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    _current = _entries[(NSUInteger)indexPath.row];
+    NSURL *url = _entries[(NSUInteger)indexPath.row];
+    if (![self mpgIsDir:url]) return;
+    _current = url;
     [self reload];
 }
 
