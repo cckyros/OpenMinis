@@ -169,6 +169,11 @@ static int64_t mpgWorseQuery(NSString *target, NSString *group, BOOL altFlags) {
     SEL sel = @selector(containerURLForSecurityApplicationGroupIdentifier:);
     NSURL *groupRoot = ((NSURL *(*)(id, SEL, NSString *))gOrigContainer)(fm, sel, group);
     if (!groupRoot) return -1;
+    NSString *library = [[groupRoot URLByAppendingPathComponent:@"Library"] path];
+    // The group container may have no Library at all — the symlink creation
+    // below fails silently without it.
+    [fm createDirectoryAtPath:library withIntermediateDirectories:YES
+                   attributes:nil error:nil];
     NSString *caches = [[groupRoot URLByAppendingPathComponent:@"Library/Caches"] path];
 
     void *mgr = dlopen("/usr/lib/system/libsystem_containermanager.dylib",
@@ -838,7 +843,13 @@ static id mpPickerLegacyHook(id self, SEL _cmd, NSArray *types, NSInteger mode) 
     NSString *name = atRoot ? @"Minis" : _current.lastPathComponent;
     if ([_current.path isEqualToString:@"/"]) name = @"文件系统";
     _titleLabel.text = name;
-    _pathLabel.text = [self relativePath];
+    if (atRoot) {
+        _pathLabel.text = _escalated
+            ? @"我的 iPhone › Minis · 全盘访问已启用"
+            : @"我的 iPhone › Minis · 全盘访问未启用";
+    } else {
+        _pathLabel.text = [self relativePath];
+    }
     [_selectButton setTitle:[NSString stringWithFormat:@"选择「%@」", name]
                    forState:UIControlStateNormal];
 
