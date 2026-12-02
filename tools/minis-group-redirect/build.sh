@@ -12,6 +12,7 @@ xcrun -sdk iphoneos clang \
     -framework Foundation \
     -framework Security \
     -framework UniformTypeIdentifiers \
+    -framework UIKit \
     -install_name @rpath/MinisPortableGroup.dylib \
     -o "$OUT" \
     MinisPortableGroup.m

@@ -28,6 +28,7 @@
 // the MinisPickerDiagnostics.txt logging — no UI prompts, no log file.
 
 #import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <dlfcn.h>
@@ -296,6 +297,13 @@ static id mpPickerCopyHook(id self, SEL _cmd, NSArray *types, BOOL asCopy) {
     BOOL attach = mpIsAttachmentList(types);
     BOOL folder = mpListHasType(types, kFolderTypeID);
 
+    // The mount picker (exactly [.folder]) gets the in-app browser: the
+    // system picker's in-place grant is dead on resigned builds.
+    if (!backup && !attach && mpIsMountFolderPicker(types)) {
+        objc_setAssociatedObject(self, &kMPGFolderPickerKey, @YES,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+
     // Backup/attachment pickers: force copy + broadened type list (reference
     // behavior). Folder pickers: force IN-PLACE opening so the returned URL
     // carries a usable security scope for bookmark-based mounts. Everything
@@ -326,7 +334,12 @@ static id mpPickerTypesHook(id self, SEL _cmd, NSArray *types) {
                 mpCompatibleTypes(types), YES);
         }
         if (folder) {
-            // Guarantee in-place opening for folder pickers (mount flow).
+            // Guarantee in-place opening for folder pickers (mount flow),
+            // and flag single-folder pickers for the custom browser.
+            if (mpIsMountFolderPicker(types)) {
+                objc_setAssociatedObject(self, &kMPGFolderPickerKey, @YES,
+                                         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
             return ((id (*)(id, SEL, id, BOOL))gOrigPickerCopy)(
                 self, @selector(initForOpeningContentTypes:asCopy:), types, NO);
         }
@@ -345,6 +358,252 @@ static id mpPickerLegacyHook(id self, SEL _cmd, NSArray *types, NSInteger mode) 
         types = expanded;
     }
     return ((id (*)(id, SEL, id, NSInteger))gOrigPickerLegacy)(self, _cmd, types, mode);
+}
+
+// MARK: - Custom folder browser (mount picker replacement)
+//
+// On resigned/sideloaded builds iOS denies the File Provider security-scope
+// grant, so the system picker's Open button dead-ends for in-place folder
+// picking — a system-side decision no in-process hook can fix. Instead,
+// pickers for exactly [.folder] (the external-folder mount flow) get their
+// loadView replaced with an in-app browser rooted at the app's Documents
+// directory — the same location Files shows as "On My iPhone › Minis" when
+// UIFileSharingEnabled is set. Sandbox-local URLs need no security scope,
+// so the app's bookmark / activate / bind-mount pipeline works unmodified.
+
+static char kMPGFolderPickerKey;
+static char kMPGBrowserKey;
+static IMP gOrigLoadView = NULL;
+
+/// True only for the mount picker: exactly one content type, public.folder.
+static BOOL mpIsMountFolderPicker(NSArray *types) {
+    return [types isKindOfClass:[NSArray class]] && types.count == 1 &&
+           mpListHasType(types, kFolderTypeID);
+}
+
+@interface MPGFolderBrowser : NSObject <UITableViewDataSource, UITableViewDelegate>
+- (instancetype)initWithHostVC:(UIViewController *)vc;
+- (UIView *)buildView;
+@end
+
+@implementation MPGFolderBrowser {
+    __weak UIViewController *_host;
+    NSURL *_root;
+    NSURL *_current;
+    NSArray<NSURL *> *_entries;
+    UITableView *_table;
+    UILabel *_titleLabel;
+    UIButton *_backButton;
+    UIButton *_selectButton;
+}
+
+- (instancetype)initWithHostVC:(UIViewController *)vc {
+    self = [super init];
+    if (self) {
+        _host = vc;
+        _root = [[NSFileManager defaultManager]
+            URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
+        _current = _root;
+        _entries = @[];
+    }
+    return self;
+}
+
+- (UIView *)buildView {
+    if (!_root) return nil;
+
+    UIView *root = [[UIView alloc] initWithFrame:CGRectZero];
+    root.backgroundColor = [UIColor systemBackgroundColor];
+
+    // Top bar: back button + current folder title + cancel button.
+    UIView *topBar = [[UIView alloc] init];
+    topBar.translatesAutoresizingMaskIntoConstraints = NO;
+
+    _backButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    _backButton.translatesAutoresizingMaskIntoConstraints = NO;
+    [_backButton setTitle:@"‹ 返回" forState:UIControlStateNormal];
+    _backButton.titleLabel.font = [UIFont systemFontOfSize:17];
+    [_backButton addTarget:self action:@selector(goBack) forControlEvents:UIControlEventTouchUpInside];
+    [topBar addSubview:_backButton];
+
+    _titleLabel = [[UILabel alloc] init];
+    _titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    _titleLabel.font = [UIFont boldSystemFontOfSize:17];
+    _titleLabel.textAlignment = NSTextAlignmentCenter;
+    _titleLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    [topBar addSubview:_titleLabel];
+
+    UIButton *cancelButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    cancelButton.translatesAutoresizingMaskIntoConstraints = NO;
+    [cancelButton setTitle:@"取消" forState:UIControlStateNormal];
+    cancelButton.titleLabel.font = [UIFont systemFontOfSize:17];
+    [cancelButton addTarget:self action:@selector(cancel) forControlEvents:UIControlEventTouchUpInside];
+    [topBar addSubview:cancelButton];
+
+    // Bottom select button.
+    _selectButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    _selectButton.translatesAutoresizingMaskIntoConstraints = NO;
+    _selectButton.titleLabel.font = [UIFont boldSystemFontOfSize:17];
+    _selectButton.backgroundColor = [UIColor systemBlueColor];
+    [_selectButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    _selectButton.layer.cornerRadius = 10;
+    _selectButton.clipsToBounds = YES;
+    [_selectButton addTarget:self action:@selector(confirm) forControlEvents:UIControlEventTouchUpInside];
+
+    // Folder list.
+    _table = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
+    _table.translatesAutoresizingMaskIntoConstraints = NO;
+    _table.dataSource = self;
+    _table.delegate = self;
+    UIRefreshControl *rc = [[UIRefreshControl alloc] init];
+    [rc addTarget:self action:@selector(reload) forControlEvents:UIControlEventValueChanged];
+    _table.refreshControl = rc;
+
+    [root addSubview:topBar];
+    [root addSubview:_table];
+    [root addSubview:_selectButton];
+
+    UILayoutGuide *safe = root.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [topBar.topAnchor constraintEqualToAnchor:safe.topAnchor],
+        [topBar.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],
+        [topBar.trailingAnchor constraintEqualToAnchor:root.trailingAnchor],
+        [topBar.heightAnchor constraintEqualToConstant:48],
+
+        [_backButton.leadingAnchor constraintEqualToAnchor:topBar.leadingAnchor constant:12],
+        [_backButton.centerYAnchor constraintEqualToAnchor:topBar.centerYAnchor],
+
+        [cancelButton.trailingAnchor constraintEqualToAnchor:topBar.trailingAnchor constant:-12],
+        [cancelButton.centerYAnchor constraintEqualToAnchor:topBar.centerYAnchor],
+
+        [_titleLabel.leadingAnchor constraintEqualToAnchor:_backButton.trailingAnchor constant:8],
+        [_titleLabel.trailingAnchor constraintEqualToAnchor:cancelButton.leadingAnchor constant:-8],
+        [_titleLabel.centerYAnchor constraintEqualToAnchor:topBar.centerYAnchor],
+
+        [_selectButton.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:16],
+        [_selectButton.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-16],
+        [_selectButton.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-8],
+        [_selectButton.heightAnchor constraintEqualToConstant:50],
+
+        [_table.topAnchor constraintEqualToAnchor:topBar.bottomAnchor],
+        [_table.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],
+        [_table.trailingAnchor constraintEqualToAnchor:root.trailingAnchor],
+        [_table.bottomAnchor constraintEqualToAnchor:_selectButton.topAnchor constant:-8],
+    ]];
+
+    [self reload];
+    return root;
+}
+
+- (void)reload {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray *keys = @[NSURLIsDirectoryKey, NSURLNameKey];
+    NSArray *items = [fm contentsOfDirectoryAtURL:_current
+                       includingPropertiesForKeys:keys
+                                          options:NSDirectoryEnumerationSkipsHiddenFiles
+                                            error:nil];
+    NSMutableArray *dirs = [NSMutableArray array];
+    for (NSURL *url in items) {
+        NSNumber *isDir = nil;
+        [url getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:nil];
+        if ([isDir boolValue]) [dirs addObject:url];
+    }
+    [dirs sortUsingComparator:^NSComparisonResult(NSURL *a, NSURL *b) {
+        return [a.lastPathComponent localizedStandardCompare:b.lastPathComponent];
+    }];
+    _entries = dirs;
+
+    BOOL atRoot = [_current.path isEqualToString:_root.path];
+    _backButton.hidden = atRoot;
+    NSString *name = atRoot ? @"Minis" : _current.lastPathComponent;
+    _titleLabel.text = name;
+    [_selectButton setTitle:[NSString stringWithFormat:@"选择「%@」", name]
+                   forState:UIControlStateNormal];
+
+    if (_entries.count == 0) {
+        UILabel *empty = [[UILabel alloc] init];
+        empty.text = @"这里没有文件夹\n\n在文件 App 的「我的 iPhone › Minis」里\n新建或拖入文件夹后，下拉刷新";
+        empty.numberOfLines = 0;
+        empty.textAlignment = NSTextAlignmentCenter;
+        empty.textColor = [UIColor secondaryLabelColor];
+        empty.font = [UIFont systemFontOfSize:15];
+        _table.backgroundView = empty;
+    } else {
+        _table.backgroundView = nil;
+    }
+
+    [_table reloadData];
+    [_table.refreshControl endRefreshing];
+}
+
+- (void)goBack {
+    if ([_current.path isEqualToString:_root.path]) return;
+    NSURL *up = [_current URLByDeletingLastPathComponent];
+    if (![up.path hasPrefix:_root.path]) up = _root;
+    _current = up;
+    [self reload];
+}
+
+- (void)cancel {
+    [_host dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (void)confirm {
+    UIViewController *vc = _host;
+    NSURL *url = _current;
+    if (!vc || !url) return;
+    id del = ((id (*)(id, SEL))objc_msgSend)(vc, @selector(delegate));
+    SEL cb = @selector(documentPicker:didPickDocumentsAtURLs:);
+    if (del && [del respondsToSelector:cb]) {
+        ((void (*)(id, SEL, id, id))objc_msgSend)(del, cb, vc, @[url]);
+    }
+    [vc dismissViewControllerAnimated:YES completion:nil];
+}
+
+// MARK: UITableViewDataSource / Delegate
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    return (NSInteger)_entries.count;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView
+         cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    static NSString *cellID = @"MPGFolderCell";
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:cellID];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault
+                                      reuseIdentifier:cellID];
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        cell.imageView.image = [UIImage systemImageNamed:@"folder.fill"];
+    }
+    cell.textLabel.text = _entries[(NSUInteger)indexPath.row].lastPathComponent;
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    _current = _entries[(NSUInteger)indexPath.row];
+    [self reload];
+}
+
+@end
+
+/// loadView replacement: folder-mount pickers never load the (broken) remote
+/// picker UI — they get the in-app sandbox browser instead. Everything else
+/// is delegated to the original implementation.
+static void mpLoadViewHook(id self, SEL _cmd) {
+    if ([objc_getAssociatedObject(self, &kMPGFolderPickerKey) boolValue]) {
+        MPGFolderBrowser *browser = [[MPGFolderBrowser alloc]
+            initWithHostVC:(UIViewController *)self];
+        UIView *view = [browser buildView];
+        if (view) {
+            ((void (*)(id, SEL, id))objc_msgSend)(self, @selector(setView:), view);
+            objc_setAssociatedObject(self, &kMPGBrowserKey, browser,
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            return;
+        }
+    }
+    ((void (*)(id, SEL))gOrigLoadView)(self, _cmd);
 }
 
 // MARK: - Install
@@ -373,6 +632,23 @@ static void mpSwizzlePicker(Class picker) {
     if (m) {
         IMP old = method_setImplementation(m, (IMP)mpPickerLegacyHook);
         gOrigPickerLegacy = old;
+    }
+
+    // loadView — class_addMethod so we override ONLY on the picker class
+    // (loadView is usually inherited from the remote-VC superclass; blindly
+    // method_setImplementation on an inherited Method would corrupt every
+    // view controller in the process).
+    SEL lv = @selector(loadView);
+    Method lm = class_getInstanceMethod(picker, lv);
+    if (lm) {
+        IMP inherited = method_getImplementation(lm);
+        const char *enc = method_getTypeEncoding(lm);
+        if (class_addMethod(picker, lv, (IMP)mpLoadViewHook, enc)) {
+            gOrigLoadView = inherited;
+        } else {
+            gOrigLoadView = method_setImplementation(
+                class_getInstanceMethod(picker, lv), (IMP)mpLoadViewHook);
+        }
     }
 }
 
