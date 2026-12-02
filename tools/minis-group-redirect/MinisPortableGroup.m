@@ -226,38 +226,82 @@ static int64_t mpgWorseQuery(NSString *target, NSString *group, BOOL altFlags) {
 
 static BOOL mpgEscalatedFS = NO;
 static int mpgWQSuccessCount = 0;
+static NSMutableSet *mpgConsumedPaths = nil;
+static NSString *mpgWQGroup = nil;
+static BOOL mpgWQAltFlags = NO;
 
-/// One-shot escalation: consume a sandbox extension for each useful root.
-/// Best result wins — "/" grants everything; narrower roots are fallback.
+/// True when path is already inside a consumed extension's subtree.
+static BOOL mpgPathCovered(NSString *path) {
+    for (NSString *c in mpgConsumedPaths) {
+        if ([path isEqualToString:c] ||
+            [path hasPrefix:[c stringByAppendingString:@"/"]]) return YES;
+    }
+    return NO;
+}
+
+/// Reduce a deep path to its container-level root — extensions validate
+/// "is a container path", so AppGroup/<uuid>/sub/dir must be requested as
+/// AppGroup/<uuid>.
+static NSString *mpgContainerRoot(NSString *path) {
+    static NSArray *bases = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        bases = @[@"/var/mobile/Containers/Data/Application",
+                  @"/var/mobile/Containers/Shared/AppGroup",
+                  @"/var/mobile/Containers/Data/PluginKitPlugin",
+                  @"/var/mobile/Containers/Data/InternalDaemon",
+                  @"/var/containers/Shared/SystemGroup",
+                  @"/var/containers/Data/System"];
+    });
+    for (NSString *b in bases) {
+        NSString *prefix = [b stringByAppendingString:@"/"];
+        if ([path hasPrefix:prefix]) {
+            NSString *rest = [path substringFromIndex:prefix.length];
+            NSString *first = [rest componentsSeparatedByString:@"/"].firstObject;
+            if (first.length) return [prefix stringByAppendingString:first];
+        }
+    }
+    return path;
+}
+
+/// Request + consume a worse_query extension for ONE container path, then
+/// VERIFY by actually reading it — consume() returning positive proves
+/// nothing (the token may cover the symlink's unresolved target).
+static void mpgEscalatePath(NSString *path) {
+    if (!mpgWQGroup || !path.length) return;
+    if (!mpgConsumedPaths) mpgConsumedPaths = [NSMutableSet set];
+    if (mpgPathCovered(path)) return;
+    int64_t h = mpgWorseQuery(path, mpgWQGroup, mpgWQAltFlags);
+    if (h <= 0) h = mpgWorseQuery(path, mpgWQGroup, !mpgWQAltFlags);
+    if (h <= 0) return;
+    // Verification probe: a real directory read through the extension.
+    if ([[NSFileManager defaultManager] contentsOfDirectoryAtPath:path
+                                                          error:nil] != nil ||
+        [[NSFileManager defaultManager] fileExistsAtPath:path]) {
+        [mpgConsumedPaths addObject:path];
+        mpgWQSuccessCount++;
+        mpgEscalatedFS = YES;
+    }
+}
+
+/// One-shot escalation for the fixed container roots worse_query supports.
+/// Per README only *container* paths can be extended: Application/*,
+/// AppGroup (+children on iOS 27), SystemGroup, InternalDaemon, PluginKit.
+/// "/" and /var/mobile/Library can NEVER be granted — don't waste queries.
+/// Individual app containers are escalated lazily on navigation.
 static void mpgTryEscalate(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSString *group = mpSelectGroup();
         if (!group) group = mpEntitledGroups().firstObject;
         if (!group) return;
+        mpgWQGroup = group;
         NSOperatingSystemVersion v = [[NSProcessInfo processInfo] operatingSystemVersion];
-        BOOL alt = (v.majorVersion == 26);
-        // Precise targets matter: the kernel refuses to LIST container parent
-        // dirs under umbrella extensions, so each interesting subtree root is
-        // requested explicitly (WQFiles documents the same limitation).
-        NSArray *targets = @[@"/",
-                             @"/var/mobile",
-                             @"/var/mobile/Library",
-                             @"/var/mobile/Library/Mobile Documents",
-                             @"/var/mobile/Containers",
-                             @"/var/mobile/Containers/Data",
-                             @"/var/mobile/Containers/Data/Application",
-                             @"/var/mobile/Containers/Shared",
-                             @"/var/mobile/Containers/Shared/AppGroup",
-                             @"/var/containers",
-                             @"/var/mobile/Media"];
-        for (NSString *t in targets) {
-            if (mpgWorseQuery(t, group, alt) > 0 ||
-                mpgWorseQuery(t, group, !alt) > 0) {
-                mpgEscalatedFS = YES;
-                mpgWQSuccessCount++;
-            }
-        }
+        mpgWQAltFlags = (v.majorVersion == 26);
+        NSArray *targets = @[@"/var/mobile/Containers/Shared/AppGroup",
+                             @"/var/containers/Shared/SystemGroup",
+                             @"/var/containers/Data/System"];
+        for (NSString *t in targets) mpgEscalatePath(t);
     });
 }
 
@@ -987,12 +1031,10 @@ static NSString * const kMPGAppsView = @"/.mpg-apps-view";
 
     BOOL atRoot = [_current.path isEqualToString:_root.path];
     if (atRoot && _escalated) {
-        // Gateway rows — direct jumps to known fixed paths, bypassing the
-        // parent dirs the kernel refuses to list. Insertion order is
-        // reversed: each row lands at index 0.
-        [all insertObject:[NSURL fileURLWithPath:@"/var/mobile/Containers/Data/Application" isDirectory:YES] atIndex:0];
-        [all insertObject:[NSURL fileURLWithPath:@"/"] atIndex:0];
-        [all insertObject:[NSURL fileURLWithPath:@"/var/mobile/Library/Mobile Documents/com~apple~CloudDocs" isDirectory:YES] atIndex:0];
+        // Gateway rows — only paths worse_query can actually extend:
+        // container roots per the PoC README. Insertion order is reversed.
+        [all insertObject:[NSURL fileURLWithPath:@"/var/containers/Shared/SystemGroup" isDirectory:YES] atIndex:0];
+        [all insertObject:[NSURL fileURLWithPath:@"/var/mobile/Containers/Shared/AppGroup" isDirectory:YES] atIndex:0];
         [all insertObject:[NSURL fileURLWithPath:kMPGAppsView] atIndex:0];
         if (mpgLocalStoragePath) {
             [all insertObject:[NSURL fileURLWithPath:mpgLocalStoragePath isDirectory:YES] atIndex:0];
@@ -1006,8 +1048,8 @@ static NSString * const kMPGAppsView = @"/.mpg-apps-view";
     _titleLabel.text = name;
     if (atRoot) {
         _pathLabel.text = _escalated
-            ? [NSString stringWithFormat:@"我的 iPhone › Minis · 全盘访问已启用 (%d)", mpgWQSuccessCount]
-            : @"我的 iPhone › Minis · 全盘访问未启用";
+            ? [NSString stringWithFormat:@"我的 iPhone › Minis · 扩展已验证 ×%d", mpgWQSuccessCount]
+            : @"我的 iPhone › Minis · 扩展未生效";
     } else {
         _pathLabel.text = [self relativePath];
     }
@@ -1226,7 +1268,14 @@ static NSString * const kMPGAppsView = @"/.mpg-apps-view";
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     NSURL *url = _entries[(NSUInteger)indexPath.row];
-    if (![url.path isEqualToString:kMPGAppsView] && ![self mpgIsDir:url]) return;
+    BOOL sentinel = [url.path isEqualToString:kMPGAppsView];
+    // Lazy escalation BEFORE the isDir probe: without the extension even
+    // stat may be denied on foreign containers. Extensions are subtree-
+    // scoped, so normalize to the container-level root first.
+    if (!sentinel && ![url.path hasPrefix:_root.path]) {
+        mpgEscalatePath(mpgContainerRoot(url.path));
+    }
+    if (!sentinel && ![self mpgIsDir:url]) return;
     _current = url;
     [self reload];
 }
