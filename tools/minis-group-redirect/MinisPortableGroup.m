@@ -384,7 +384,7 @@ static void mpgFindLocalStorage(void) {
                     qsetclass(query, 7);
                     xpc_object_t ident = xpc_string_create(gid.UTF8String);
                     qsetids(query, ident);
-                    xpc_object_t result = (xpc_object_t)qresult(query);
+                    xpc_object_t result = (__bridge xpc_object_t)qresult(query);
                     const char *p = result ? xpc_dictionary_get_string(result, "path") : NULL;
                     if (!p && result) p = xpc_dictionary_get_string(result, "Path");
                     if (p) groupRoot = [NSURL fileURLWithPath:@(p) isDirectory:YES];
@@ -974,16 +974,24 @@ static NSString * const kMPGAppsView = @"/.mpg-apps-view";
     return root;
 }
 
-// Aggregate view data source: LSApplicationWorkspace hands us every app's
-// dataContainerURL + localized name directly — no parent-dir listing needed.
+// Aggregate view data source: try LaunchServices first, then
+// MobileInstallationLookup (the jailbreak-tool standard) — both enumerate
+// installed apps without needing any directory listing.
+static int mpgLSProxyCount = 0;
+static int mpgMIAppCount = 0;
+
 - (NSArray<NSURL *> *)mpgInstalledAppContainers {
     NSMutableArray *urls = [NSMutableArray array];
     NSMutableDictionary *names = [NSMutableDictionary dictionary];
+    mpgLSProxyCount = 0;
+    mpgMIAppCount = 0;
+
     Class wsCls = NSClassFromString(@"LSApplicationWorkspace");
     id ws = wsCls ? ((id (*)(id, SEL))objc_msgSend)(
         wsCls, NSSelectorFromString(@"defaultWorkspace")) : nil;
     NSArray *apps = ws ? ((id (*)(id, SEL))objc_msgSend)(
         ws, NSSelectorFromString(@"allApplications")) : nil;
+    mpgLSProxyCount = (int)apps.count;
     for (id proxy in apps ?: @[]) {
         NSURL *u = [proxy valueForKey:@"dataContainerURL"];
         if (![u isKindOfClass:[NSURL class]] || !u.path.length) continue;
@@ -996,6 +1004,32 @@ static NSString * const kMPGAppsView = @"/.mpg-apps-view";
         [urls addObject:u];
         names[u.path] = name;
     }
+
+    if (urls.count == 0) {
+        // Fallback: MobileInstallation.framework — installd's own registry.
+        void *mi = dlopen("/System/Library/PrivateFrameworks/MobileInstallation.framework/MobileInstallation",
+                          RTLD_NOW | RTLD_LOCAL);
+        typedef CFTypeRef (*mpMILookup)(CFTypeRef);
+        mpMILookup lookup = (mpMILookup)(mi ? dlsym(mi, "MobileInstallationLookup") : NULL);
+        if (lookup) {
+            NSDictionary *dict = CFBridgingRelease(lookup(NULL));
+            for (NSString *bid in dict ?: @{}) {
+                NSDictionary *info = dict[bid];
+                if (![info isKindOfClass:[NSDictionary class]]) continue;
+                NSString *c = info[@"Container"];
+                if (![c isKindOfClass:[NSString class]] || !c.length) continue;
+                mpgMIAppCount++;
+                NSURL *u = [NSURL fileURLWithPath:c isDirectory:YES];
+                if (names[u.path]) continue;
+                NSString *name = info[@"CFBundleDisplayName"];
+                if (![name isKindOfClass:[NSString class]] || !name.length) name = bid;
+                [urls addObject:u];
+                names[u.path] = name;
+            }
+        }
+        if (mi) dlclose(mi);
+    }
+
     _appNameMap = names;
     return [urls sortedArrayUsingComparator:^NSComparisonResult(NSURL *a, NSURL *b) {
         return [names[a.path] localizedStandardCompare:names[b.path]];
@@ -1043,7 +1077,9 @@ static NSString * const kMPGAppsView = @"/.mpg-apps-view";
         _selectButton.enabled = NO;
         if (_entries.count == 0) {
             UILabel *empty = [[UILabel alloc] init];
-            empty.text = @"未获取到 App 列表\n（LaunchServices 未返回数据）";
+            empty.text = [NSString stringWithFormat:
+                @"未获取到 App 列表\n（LS:%d 项 / MI:%d 项）",
+                mpgLSProxyCount, mpgMIAppCount];
             empty.numberOfLines = 0;
             empty.textAlignment = NSTextAlignmentCenter;
             empty.textColor = [UIColor secondaryLabelColor];
