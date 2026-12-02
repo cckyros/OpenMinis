@@ -19,6 +19,24 @@ TARGET = "Payload/Minis.app/PlugIns/MinisFileProvider.appex/Info.plist"
 KEY = "NSExtensionFileProviderDocumentGroup"
 
 patched = False
+binpatched = False
+
+# Mount-folder validation bypass.
+#
+# The release binary validates picked mount paths against Minis's own
+# container prefixes (pure string canonicalization + prefix compare, no
+# symlink resolution, no case folding) and rejects with enum codes:
+#   w0=0 ok / 1 /Volumes / 2 inside own data / 3 contains own data.
+# The validator is an internal Swift function — not hookable at runtime —
+# but the IPA is ours before signing, so neuter it statically:
+# replace the first two instructions with `mov w0, #0; ret` (always pass).
+# LCSign re-signs afterwards, so the static patch is legitimate.
+# Exact for Minis 1.17 (15); verified against the unsigned binary.
+MAIN_BINARY = "Payload/Minis.app/Minis"
+VAL_OFFSET = 0x20358C  # file offset of the validator in 1.17(15) arm64
+VAL_EXPECT = bytes.fromhex("ff8302d1fc6f04a9")  # sub sp,sp,#0xa0; stp x28,x27,...
+VAL_PATCH = bytes.fromhex("00000052c0035fd6")  # mov w0, #0 ; ret
+
 with zipfile.ZipFile(SRC) as zin, zipfile.ZipFile(DST, "w") as zout:
     for item in zin.infolist():
         data = zin.read(item.filename)
@@ -34,8 +52,23 @@ with zipfile.ZipFile(SRC) as zin, zipfile.ZipFile(DST, "w") as zout:
                 print(f"patched {KEY}: {old} -> {NEW_GROUP}")
             else:
                 print(f"warning: {KEY} not found in {TARGET}", file=sys.stderr)
+        elif item.filename == MAIN_BINARY:
+            if data[:4] != bytes.fromhex("cffaedfe"):
+                sys.exit("main binary is not thin arm64 — refusing to patch")
+            actual = data[VAL_OFFSET:VAL_OFFSET + 8]
+            if actual != VAL_EXPECT:
+                sys.exit(
+                    f"validator bytes mismatch at {VAL_OFFSET:#x}: "
+                    f"{actual.hex()} != {VAL_EXPECT.hex()} — binary version "
+                    "differs from 1.17(15), patch offsets invalid"
+                )
+            data = data[:VAL_OFFSET] + VAL_PATCH + data[VAL_OFFSET + 8:]
+            binpatched = True
+            print(f"patched mount validation at {VAL_OFFSET:#x}: always pass")
         zout.writestr(item, data)
 
 if not patched:
     sys.exit("target plist not found — IPA layout may differ")
+if not binpatched:
+    sys.exit("main binary not found — IPA layout may differ")
 print(f"wrote {DST}")
