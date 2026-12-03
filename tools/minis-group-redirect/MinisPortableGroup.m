@@ -35,6 +35,14 @@
 #import <xpc/xpc.h>
 #import <Security/Security.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <string.h>
+
+// Private but stable syscall wrapper — inode→path resolution that ignores
+// directory-listing permissions entirely (the same primitive WQFiles uses).
+extern ssize_t fsgetpath(char *buf, size_t bufsize, fsid_t *fsid, uint64_t objid);
 
 // SecTask SPI — exported by Security.framework but absent from public headers.
 typedef const struct __SecTask *SecTaskRef;
@@ -452,7 +460,48 @@ static void mpgFindLocalStorage(void) {
     });
 }
 
-/// Resolve an app's DATA container from its bundle identifier via a plain
+/// Inode→path enumeration of direct children under a container parent.
+// fsgetpath is a vnode lookup — it ignores readdir permission entirely,
+// which is exactly what the kernel denies on container parents. The fsid
+// comes from OUR OWN container (always stat-able, same data volume); the
+// inode ceiling is a fresh file's object id — APFS ids increase
+// monotonically, so every pre-existing container sits below it.
+static NSArray<NSString *> *mpgPathLeak(NSString *base) {
+    NSString *probeDir = [[NSFileManager defaultManager]
+        URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject.path;
+    struct statfs sfs;
+    if (!probeDir.length || statfs(probeDir.fileSystemRepresentation, &sfs) != 0)
+        return nil;
+    fsid_t fsid = sfs.f_fsid;
+
+    uint64_t maxIno = 0;
+    NSString *probe = [probeDir stringByAppendingPathComponent:
+        [NSString stringWithFormat:@".mpg-ino-%d", getpid()]];
+    if ([[NSFileManager defaultManager] createFileAtPath:probe contents:nil attributes:nil]) {
+        struct stat st;
+        if (stat(probe.fileSystemRepresentation, &st) == 0)
+            maxIno = (uint64_t)st.st_ino;
+        [[NSFileManager defaultManager] removeItemAtPath:probe error:nil];
+    }
+    if (!maxIno) return nil;
+
+    NSString *prefix = [base hasSuffix:@"/"]
+        ? [base substringToIndex:base.length - 1] : base;
+    const char *pfx = prefix.UTF8String;
+    size_t plen = strlen(pfx);
+    NSMutableArray *out = [NSMutableArray array];
+    char buf[PATH_MAX];
+    for (uint64_t ino = 1; ino <= maxIno; ino++) {
+        if (fsgetpath(buf, sizeof(buf), &fsid, ino) <= 0) continue;
+        if (strncmp(buf, pfx, plen) != 0) continue;
+        if (buf[plen] != '/' || strchr(buf + plen + 1, '/')) continue;
+        NSString *s = @(buf);
+        if (s.length > plen + 1) [out addObject:s];
+    }
+    return out;
+}
+
+// Resolve an app's DATA container from its bundle identifier via a plain
 /// MCM path query (no exploit flags). The right container class is probed
 /// once and cached — candidate values cover the known MCM class space.
 static NSString *mpgResolveAppContainer(NSString *bid) {
@@ -891,6 +940,7 @@ static NSString * const kMPGBidPrefix = @"/.mpg-bid/";
     UIButton *_backButton;
     UIButton *_selectButton;
     BOOL _escalated;              // worse_query extension consumed — full FS access
+    BOOL _pathleakRunning;        // inode scan in flight for the aggregate view
 }
 
 - (instancetype)initWithHostVC:(UIViewController *)vc {
@@ -1199,6 +1249,30 @@ static int mpgMIAppCount = 0;
         }
         [_table reloadData];
         [_table.refreshControl endRefreshing];
+
+        // Last resort when every registry lookup fails: brute-force inodes
+        // on the data volume via fsgetpath (ignores readdir permission).
+        // Runs off-main — millions of syscalls take seconds.
+        if (_entries.count == 0 && !_pathleakRunning) {
+            _pathleakRunning = YES;
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                NSArray *paths = mpgPathLeak(@"/var/mobile/Containers/Data/Application");
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    _pathleakRunning = NO;
+                    if (![_current.path isEqualToString:kMPGAppsView]) return;
+                    if (paths.count) {
+                        NSMutableArray *u = [NSMutableArray array];
+                        for (NSString *p in paths)
+                            [u addObject:[NSURL fileURLWithPath:p isDirectory:YES]];
+                        _entries = u;
+                        _table.backgroundView = nil;
+                        _pathLabel.text = [NSString stringWithFormat:
+                            @"%lu 个 App（inode 枚举）", (unsigned long)_entries.count];
+                        [_table reloadData];
+                    }
+                });
+            });
+        }
         return;
     }
     NSFileManager *fm = [NSFileManager defaultManager];
@@ -1494,6 +1568,24 @@ static int mpgMIAppCount = 0;
     if (!sentinel && ![self mpgIsDir:url]) return;
     _current = url;
     [self reload];
+    // inode-enumerated containers show UUIDs — resolve a display name from
+    // the container's own metadata plist (readable once its extension is on).
+    if ([url.path containsString:@"/Containers/Data/Application/"] &&
+        !_appNameMap[url.path]) [self mpgNameContainer:url];
+}
+
+- (void)mpgNameContainer:(NSURL *)url {
+    NSString *mp = [url.path stringByAppendingPathComponent:
+        @".com.apple.mobile_container_manager.metadata.plist"];
+    NSDictionary *meta = [NSDictionary dictionaryWithContentsOfFile:mp];
+    NSString *bid = meta[@"MCMMetadataIdentifier"];
+    if (![bid isKindOfClass:[NSString class]] || !bid.length) return;
+    Class proxyCls = NSClassFromString(@"LSApplicationProxy");
+    id proxy = proxyCls ? ((id (*)(id, SEL, id))objc_msgSend)(proxyCls,
+        NSSelectorFromString(@"applicationProxyForIdentifier:"), bid) : nil;
+    NSString *name = [proxy valueForKey:@"localizedName"];
+    if ([name isKindOfClass:[NSString class]] && name.length)
+        _appNameMap[url.path] = name;
 }
 
 @end
